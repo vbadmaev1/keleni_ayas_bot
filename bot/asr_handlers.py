@@ -1,14 +1,13 @@
 """Роутер: голосовые, аудио и видео -> расшифровка. Подключается в main.py, только если ASR включён и модель есть."""
 import asyncio, html, logging, math, os, tempfile
 from aiogram import F, Router
-from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message
 
 from .asr import AsrError, Recognizer
 from .storage import Storage
+from .texts import ASR_BUSY, ASR_TOO_LONG, AUTOMATIC_TRANSCRIPT
 
 log = logging.getLogger("keleni.asr")
-NOTE = "<i>Автоматическая расшифровка может содержать ошибки; проверяйте по записи.</i>"
 
 
 async def probe_duration(path: str) -> float | None:
@@ -37,16 +36,6 @@ async def probe_duration(path: str) -> float | None:
     return None
 
 
-def estimate_text(seconds: float | None) -> str:
-    if seconds is None:
-        return ""
-    minutes, rest = divmod(5 * math.ceil(seconds / 5), 60)
-    duration = f"{rest} с"
-    if minutes:
-        duration = f"{minutes} мин" + (f" {duration}" if rest else "")
-    return f"\nПримерное время до результата — {duration}."
-
-
 def build_asr_router(rec: Recognizer, admins: set, storage: Storage) -> Router:
     r = Router()
     MEDIA = F.voice | F.audio | F.video | F.video_note | (F.document & F.document.mime_type.regexp(r"^(audio|video)/"))
@@ -57,67 +46,55 @@ def build_asr_router(rec: Recognizer, admins: set, storage: Storage) -> Router:
         uid = m.from_user.id
         admin = uid in admins
         if f.file_size and f.file_size > rec.max_bytes:
-            await m.answer(f"Файл больше {rec.max_bytes // 2**20} МБ. Пришлите покороче.")
+            await m.answer(f"Файл больше {rec.max_bytes // 2**20} МБ. Пришлите файл меньшего размера.")
             return
         dur = getattr(f, "duration", None)
         if dur and dur > rec.max_sec:
-            await m.answer(f"Запись длиннее {rec.max_sec} с ({dur} с). Пришлите кусок покороче.")
+            await m.answer(ASR_TOO_LONG.format(seconds=rec.max_sec))
             return
-        if rec.queue_full():
-            await m.answer("Сейчас много запросов. Попробуйте через минуту.")
+        if not rec.try_reserve():
+            await m.answer(ASR_BUSY)
             return
         if not admin:
             deny = rec.limits.check(uid)
             if deny:
+                rec.release_reservation()
                 await m.answer(deny)
                 return
-        if not rec.try_reserve():
-            if not admin:
-                rec.limits.refund(uid)
-            await m.answer("Сейчас много запросов. Попробуйте через минуту.")
-            return
-        ahead = rec.requests_ahead
-        started_text = "🎙 Начинаю распознавать запись."
-        accepted_text = "⏳ Запись принята и ждёт своей очереди." if ahead else started_text
-        eta = rec.estimate_seconds(dur, f.file_size or 0, ahead=ahead)
         done = False
         reserved = True
         try:
-            progress = await m.answer(accepted_text + estimate_text(eta))
+            await m.answer("Запись принята. Пришлю расшифровку.")
             with tempfile.TemporaryDirectory() as td:
                 path = os.path.join(td, "in")
                 await m.bot.download(f, destination=path)
                 if not dur:
                     dur = await probe_duration(path)
                     if dur and dur > rec.max_sec:
-                        raise AsrError(f"Запись длиннее {rec.max_sec} с. Пришлите кусок покороче.")
-
-                async def announce_start():
-                    try:
-                        await progress.edit_text(started_text + estimate_text(rec.estimate_seconds(dur)))
-                    except TelegramAPIError:
-                        log.debug("не удалось обновить статус распознавания", exc_info=True)
+                        raise AsrError(ASR_TOO_LONG.format(seconds=rec.max_sec))
 
                 punctuation = bool(storage.settings(uid)["asr_punctuation"])
                 reserved = False  # transcribe_file освобождает слот в своём finally
                 texts, _ = await rec.transcribe_file(
-                    path, reserved=True, punctuation=punctuation, duration_hint=dur,
-                    on_start=announce_start if ahead or (eta is None and dur) else None,
+                    path, reserved=True, punctuation=punctuation,
                 )
             done = True
         except AsrError as e:
-            await m.answer(f"⚠️ {html.escape(str(e))}")
+            await m.answer(html.escape(str(e)))
             return
         except Exception:
             log.exception("ошибка распознавания")
-            await m.answer("⚠️ Не получилось расшифровать эту запись.")
+            await m.answer("Расшифровка не получилась. Попробуйте ещё раз чуть позже.")
             return
         finally:
             if reserved:
                 rec.release_reservation()
             if not done and not admin:
                 rec.limits.refund(uid)
-        body = "\n".join(texts) or "(речь не распознана)"
+        if not texts:
+            await m.answer("Не разобрал речь. Попробуйте прислать запись, где голос слышно лучше.")
+            return
+        body = "\n".join(texts)
         while len(body) > 3900:
             end = body.rfind("\n", 1, 3901)
             if end < 0:
@@ -126,6 +103,6 @@ def build_asr_router(rec: Recognizer, admins: set, storage: Storage) -> Router:
                 end = 3900
             await m.answer(html.escape(body[:end]))
             body = body[end:].lstrip()
-        await m.answer(f"{html.escape(body)}\n\n{NOTE}")
+        await m.answer(f"{html.escape(body)}\n\n<i>{AUTOMATIC_TRANSCRIPT}</i>")
 
     return r

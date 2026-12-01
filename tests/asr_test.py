@@ -2,6 +2,7 @@
 (ASR_MODEL_PATH), дополнительно прогоняем реальную запись.   Запуск:  python tests/asr_test.py"""
 import asyncio, os, sys, tempfile, time
 from pathlib import Path
+from threading import Event
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import numpy as np
 from bot import asr
@@ -12,7 +13,7 @@ L = Limits(cooldown=20, daily=3); t0 = 1_000_000.0
 assert L.check(1, t0) is None
 assert "Подождите" in L.check(1, t0 + 5)            # слишком часто
 assert L.check(1, t0 + 25) is None and L.check(1, t0 + 50) is None
-assert "лимит" in L.check(1, t0 + 75)               # четвёртый за сутки
+assert "Попробуйте завтра" in L.check(1, t0 + 75)               # четвёртый за сутки
 assert L.check(2, t0) is None                        # другой пользователь не затронут
 L.refund(2); assert L.check(2, t0 + 1) is None       # отказ не тратит квоту
 print("лимиты: ок")
@@ -44,14 +45,13 @@ async def limits_tests():
                           ASR_LM_PATH=str(Path(td) / "missing.arpa"), ASR_LM_URL="")
         rec = Recognizer(Path(td)); assert rec.enabled and not rec.available()   # модели нет и URL нет
         try: rec._load(); raise SystemExit("ожидали отказ без модели")
-        except AsrError: pass
+        except RuntimeError as e: assert "Модель распознавания не установлена" in str(e)
         # очередь: один запрос занимает слот, второй получает «занято», а не ставится бесконечно
-        started = asyncio.Event(); release = asyncio.Event()
         def slow(src, punctuation): time.sleep(0.3); return ["x"], 1.0
         rec._run = slow
         t1 = asyncio.create_task(rec.transcribe_file("a")); await asyncio.sleep(0.05)
         try: await rec.transcribe_file("b"); raise SystemExit("ожидали «занято»")
-        except AsrError as e: assert "много запросов" in str(e)
+        except AsrError as e: assert "много записей в очереди" in str(e)
         assert (await t1)[0] == ["x"]
         # длинная запись отклоняется до загрузки модели
         wav = Path(td) / "long.wav"
@@ -67,30 +67,31 @@ async def limits_tests():
         except AsrError as e: assert "памяти" in str(e)
         asr.free_mb = orig
         rec.queue_max = 2
-        assert rec.estimate_seconds(60) > rec.estimate_seconds(15)
-        assert rec.estimate_seconds(60, 10 * 1024**2) > rec.estimate_seconds(60)
-        assert rec.estimate_seconds(60, ahead=1) > rec.estimate_seconds(60)
-        assert rec.estimate_seconds(None) is None
+        loop = asyncio.get_running_loop()
         first_started = asyncio.Event()
-        first_release = asyncio.Event()
-        second_started = asyncio.Event()
+        first_release = Event()
+        started = []
 
-        async def hold_first():
-            first_started.set()
-            await first_release.wait()
+        def recognize(src, punctuation):
+            started.append(src)
+            if src == "a":
+                loop.call_soon_threadsafe(first_started.set)
+                assert first_release.wait(timeout=5)
+            return [src], 1.0
 
-        async def start_second():
-            second_started.set()
-
-        first = asyncio.create_task(rec.transcribe_file("a", on_start=hold_first))
-        await first_started.wait()
-        assert rec.try_reserve() and rec.requests_ahead == 1
-        second = asyncio.create_task(rec.transcribe_file("b", reserved=True, on_start=start_second))
-        await asyncio.sleep(0)
-        assert not second_started.is_set()
-        first_release.set()
-        await asyncio.gather(first, second)
-        assert second_started.is_set() and rec._waiting == 0
+        rec._run = recognize
+        first = asyncio.create_task(rec.transcribe_file("a"))
+        await asyncio.wait_for(first_started.wait(), timeout=5)
+        try:
+            assert rec.try_reserve()
+            second = asyncio.create_task(rec.transcribe_file("b", reserved=True))
+            await asyncio.sleep(0)
+            assert started == ["a"]
+            assert not rec.try_reserve()
+        finally:
+            first_release.set()
+        assert await asyncio.gather(first, second) == [(["a"], 1.0), (["b"], 1.0)]
+        assert rec._waiting == 0
     for key, value in previous.items():
         if value is None:
             os.environ.pop(key, None)

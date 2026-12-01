@@ -8,7 +8,6 @@
   x:<i>:<page>         текст с переводом, постранично
   s:<i>:<n>            предложение
   sl:<i>:<n>           предложение медленно
-  r:t | r:s            случайный текст / предложение
   d                    новый диктант
   q                    новый тест;  qa:<i>:<n>:<выбор>:<верный>
   sr:<page>            страница результатов поиска
@@ -24,7 +23,7 @@ from typing import Dict, List, Optional
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
@@ -46,7 +45,6 @@ PAGE_CHARS = 3500
 class Mode(StatesGroup):
     dictation = State()
     report = State()
-    search = State()
 
 
 def fmt_dur(sec: float) -> str:
@@ -65,28 +63,46 @@ def kb(rows) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows if row])
 
 
-MENU = {T.BTN_RANDOM, T.BTN_CATALOG, T.BTN_SENTENCE, T.BTN_DICTATION, T.BTN_QUIZ,
-        T.BTN_SEARCH, T.BTN_SETTINGS, T.BTN_ABOUT}
+def menu_button(label: str):
+    return F.text.in_({label, T.LEGACY_BUTTONS[label]})
 
 
-def main_menu() -> ReplyKeyboardMarkup:
-    b = lambda t: KeyboardButton(text=t)  # noqa: E731
+SECTIONS = {
+    T.BTN_LISTEN: (
+        "Что послушаем?",
+        [[T.BTN_CATALOG, T.BTN_RANDOM], [T.BTN_SENTENCE]],
+    ),
+    T.BTN_EXERCISES: (
+        "Выберите упражнение.",
+        [[T.BTN_DICTATION, T.BTN_QUIZ]],
+    ),
+}
+MENU_BUTTONS = {*SECTIONS, T.BTN_RECOGNIZE, T.BTN_BACK, *T.LEGACY_BUTTONS, *T.LEGACY_BUTTONS.values()}
+
+
+def reply_menu(rows: List[List[str]]) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True, keyboard=[
-        [b(T.BTN_RANDOM), b(T.BTN_CATALOG)],
-        [b(T.BTN_SENTENCE), b(T.BTN_DICTATION), b(T.BTN_QUIZ)],
-        [b(T.BTN_SEARCH), b(T.BTN_SETTINGS), b(T.BTN_ABOUT)],
+        [KeyboardButton(text=label) for label in row] for row in rows
     ])
 
 
+def main_menu(asr_available: bool) -> ReplyKeyboardMarkup:
+    listen = [T.BTN_LISTEN]
+    if asr_available:
+        listen.append(T.BTN_RECOGNIZE)
+    return reply_menu([listen, [T.BTN_EXERCISES, T.BTN_SEARCH]])
+
+
 def build_router(corpus: Corpus, storage: Storage, admins: set,
-                 cache_dir: Optional[Path] = None) -> Router:
+                 cache_dir: Optional[Path] = None, *, asr_available: bool = False) -> Router:
     r = Router()
 
     @r.message.outer_middleware()
     async def reset_mode(handler, event: Message, data):
         """Кнопка меню или команда (кроме /skip) отменяет диктант и правку."""
         text = event.text or ""
-        if text in MENU or (text.startswith("/") and not text.startswith("/skip")):
+        command = text.split(maxsplit=1)[0].split("@", 1)[0] if text.startswith("/") else ""
+        if text in MENU_BUTTONS or (command and command != "/skip"):
             state: FSMContext = data.get("state")
             if state is not None:
                 await state.clear()
@@ -138,14 +154,29 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
 
     # ---------------------------------------------------------------- меню
     @r.message(CommandStart())
-    async def start(m: Message, state: FSMContext):
-        await state.clear()
+    async def start(m: Message):
         storage.touch(m.from_user.id)
         storage.log(m.from_user.id, "start")
-        await m.answer(T.START, reply_markup=main_menu())
+        await m.answer(T.START, reply_markup=main_menu(asr_available))
+
+    @r.message(F.text == T.BTN_BACK)
+    async def back_to_menu(m: Message):
+        await m.answer("Главное меню", reply_markup=main_menu(asr_available))
+
+    @r.message(F.text.in_(set(SECTIONS)))
+    async def open_section(m: Message):
+        prompt, rows = SECTIONS[m.text]
+        await m.answer(prompt, reply_markup=reply_menu([*rows, [T.BTN_BACK]]))
+
+    @r.message(F.text == T.BTN_RECOGNIZE)
+    async def recognize_prompt(m: Message):
+        if asr_available:
+            await m.answer(T.ASR_PROMPT)
+        else:
+            await m.answer("Распознавание речи сейчас недоступно.", reply_markup=main_menu(asr_available))
 
     @r.message(Command("about"))
-    @r.message(F.text == T.BTN_ABOUT)
+    @r.message(menu_button(T.BTN_ABOUT))
     async def about(m: Message):
         inel = [t for t in corpus.texts.values() if not t.genre.startswith("manual")]
         manual = [t for t in corpus.texts.values() if t.genre in {"manual", "manual_other"}]
@@ -156,14 +187,14 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         if manual:
             text += T.ABOUT_MANUAL.format(texts=len(manual), sent=sum(len(t.sentences) for t in manual))
         if extra:
-            text += (f"\n\n<b>Дополнительный аудиокаталог</b> · {extra} записей. "
-                     "Источники и статус расшифровки указаны в карточках.")
+            text += (f"\n\n<b>Аудиокаталог</b> · {extra} записей. "
+                     "В карточках указано, откуда запись и как её расшифровали.")
         await m.answer(text, disable_web_page_preview=True)
 
     # ---------------------------------------------------------------- каталог
     def catalog_root():
         rows = [[(f"{name} ({n})", f"g:{g}:0")] for g, name, n in corpus.genres()]
-        return "Выберите раздел:", kb(rows)
+        return "Выберите раздел.", kb(rows)
 
     def genre_page(genre: str, page: int):
         items = corpus.by_genre(genre)
@@ -183,10 +214,10 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         rows.append(nav)
         rows.append([("⬅️ Разделы", "cat")])
         name = items[0].genre_ru if items else genre
-        return f"<b>{name}</b> — {len(items)}. 🔊 есть запись, 📄 только текст.", kb(rows)
+        return f"<b>{name}</b> · {len(items)}\n🔊 Есть аудио, 📄 только текст.", kb(rows)
 
     @r.message(Command("list"))
-    @r.message(F.text == T.BTN_CATALOG)
+    @r.message(menu_button(T.BTN_CATALOG))
     async def catalog(m: Message):
         text, markup = catalog_root()
         await m.answer(text, reply_markup=markup)
@@ -213,43 +244,43 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
                  + (f" <i>({html.escape(t.title_en)})</i>" if t.title_en else "")]
         who = t.speaker_names
         if who:
-            lines.append(f"🗣 {html.escape(who)}")
+            lines.append(html.escape(who))
         meta = [x for x in (t.genre_ru, f"{t.dialect} говор" if t.dialect else "",
                             t.place, t.year) if x]
         lines.append(" · ".join(meta))
         info = plural(len(t.sentences), "предложение", "предложения", "предложений")
         if t.duration:
-            info = f"⏱ {fmt_dur(t.duration)} · " + info
+            info = f"{fmt_dur(t.duration)} · " + info
         lines.append(info)
         if not t.audio:
-            lines.append("📄 Записи нет, только текст.")
+            lines.append("Доступен только текст.")
         elif not t.aligned and not t.id.startswith("catalog_"):
-            lines.append("По предложениям слушать нельзя: в корпусе нет разметки по времени.")
+            lines.append("Эту запись можно слушать только целиком.")
         if t.note:
-            lines.append(f"ℹ️ {html.escape(t.note)}")
+            lines.append(html.escape(t.note))
         if t.has_automatic_transcript:
-            lines.append(f"⚠️ {T.AUTOMATIC_TRANSCRIPT}")
+            lines.append(T.AUTOMATIC_TRANSCRIPT)
         if t.source_url:
-            label = "Полная запись у источника" if t.preview_end > t.preview_start else "Источник записи"
+            label = "Полная запись на сайте источника" if t.preview_end > t.preview_start else "Источник записи"
             lines.append(f'<a href="{html.escape(t.source_url, quote=True)}">{label}</a>')
         if t.text_source_url:
             lines.append(f'<a href="{html.escape(t.text_source_url, quote=True)}">Печатный текст</a>')
         if t.partial:
             covered = t.sentences[-1].end
-            lines.append(f"ℹ️ Текст расшифрован только для первых {fmt_dur(covered)} записи.")
+            lines.append(f"Текст есть до отметки {fmt_dur(covered)}.")
         first = t.sentences[0].cyr if t.sentences else ""
         if first:
             lines.append(f"\n<i>{html.escape(first[:200])}…</i>")
         i = idx(t)
         rows = []
         if t.full_audio:
-            rows.append([("▶️ Вся запись", f"f:{i}")])
+            rows.append([("Слушать целиком", f"f:{i}")])
         elif t.preview_audio:
-            rows.append([("▶️ Аудиофрагмент", f"f:{i}")])
+            rows.append([("Слушать фрагмент", f"f:{i}")])
         if t.aligned:
-            rows.append([("🎧 По предложениям", f"s:{i}:1")])
+            rows.append([("По предложениям", f"s:{i}:1")])
         rows.append([(transcript_button(t), f"x:{i}:0")])
-        rows.append([("⬅️ К списку", f"g:{t.genre}:{corpus.by_genre(t.genre).index(t) // PAGE_TEXTS}")])
+        rows.append([("К списку", f"g:{t.genre}:{corpus.by_genre(t.genre).index(t) // PAGE_TEXTS}")])
         return "\n".join(lines), kb(rows)
 
     @r.callback_query(F.data.startswith("t:"))
@@ -263,12 +294,12 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         await c.answer()
 
     def transcript_button(t: Text) -> str:
-        return "📝 Расшифровка" if t.id.startswith("catalog_") else "📝 Текст с переводом"
+        return "Расшифровка" if t.id.startswith("catalog_") else "Текст с переводом"
 
     async def send_full(m: Message, t: Text, user_id: int):
         path = t.full_audio or t.preview_audio
         if path is None:
-            await m.answer("Аудиофайл записи сейчас недоступен.")
+            await m.answer("Аудио сейчас недоступно. Текст можно открыть в карточке.")
             return
         is_preview = path.parent.name == "preview"
         event = "preview" if is_preview else "full"
@@ -281,7 +312,8 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         i = idx(t)
         rows = [[(transcript_button(t), f"x:{i}:0")]]
         if t.aligned:
-            rows[0].append(("🎧 По предложениям", f"s:{i}:1"))
+            rows[0].append(("По предложениям", f"s:{i}:1"))
+        rows.append([("К записи", f"t:{i}")])
         await m.bot.send_chat_action(m.chat.id, "upload_voice")
         duration = t.preview_end - t.preview_start if is_preview else t.duration
         await send_audio_file(m, path, f"{event}:{t.id}", cap, kb(rows), duration)
@@ -311,7 +343,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             cur += block
         if cur:
             pages.append(cur)
-        return pages or ["(пусто)"]
+        return pages or ["Текста для этой записи пока нет."]
 
     @r.callback_query(F.data.startswith("x:"))
     async def cb_fulltext(c: CallbackQuery):
@@ -325,8 +357,8 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             head += f" · стр. {page + 1}/{len(pages)}"
         rows = []
         if page < len(pages) - 1:
-            rows.append([("Дальше ▶️", f"x:{i}:{page + 1}")])
-        rows.append([("⬅️ К записи", f"t:{i}")])
+            rows.append([("Следующая страница", f"x:{i}:{page + 1}")])
+        rows.append([("К записи", f"t:{i}")])
         await c.message.answer(f"{head}\n\n{pages[page]}", reply_markup=kb(rows))
         await c.answer()
 
@@ -352,8 +384,8 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         if n < total:
             nav.append(("▶️", f"s:{i}:{n + 1}"))
         return kb([nav,
-                   [("🐢 0.75×", f"sl:{i}:{n}"), ("⚠️ Ошибка", f"er:{i}:{n}")],
-                   [("📝 Весь текст", f"x:{i}:0"), ("⬅️ К записи", f"t:{i}")]])
+                   [("Медленнее (0,75×)", f"sl:{i}:{n}"), ("Сообщить об ошибке", f"er:{i}:{n}")],
+                   [("Весь текст", f"x:{i}:0"), ("К записи", f"t:{i}")]])
 
     async def send_sentence(m: Message, t: Text, n: int, user_id: int, slow: bool = False):
         s = t.sentences[n - 1]
@@ -361,14 +393,14 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         clip = t.clip(n)
         cap = sentence_caption(s, t, st)
         if not clip:
-            await m.answer(cap + "\n\n(для этого предложения нет отдельного аудио)",
+            await m.answer(cap + "\n\nДля этого предложения нет отдельного аудио.",
                            reply_markup=sentence_kb(t, n))
             return
         storage.log(user_id, "slow" if slow else "sentence", f"{t.id}:{n}")
         if slow:
             clip = await slow_version(clip)
             if clip is None:
-                await m.answer("Не получилось замедлить запись 😔")
+                await m.answer("Не удалось замедлить запись. Попробуйте ещё раз.")
                 return
             cap = "🐢 " + cap
         key = f"{'slow' if slow else 'sent'}:{t.id}:{n}"
@@ -405,15 +437,12 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
 
     # ---------------------------------------------------------------- случайное
     @r.message(Command("random"))
-    @r.message(F.text == T.BTN_RANDOM)
+    @r.message(menu_button(T.BTN_RANDOM))
     async def random_text(m: Message):
-        t = corpus.random_text()
-        text, markup = text_card(t)
-        await m.answer(text, reply_markup=markup)
-        await send_full(m, t, m.from_user.id)
+        await send_full(m, corpus.random_text(), m.from_user.id)
 
     @r.message(Command("sentence"))
-    @r.message(F.text == T.BTN_SENTENCE)
+    @r.message(menu_button(T.BTN_SENTENCE))
     async def random_sentence(m: Message):
         s = corpus.random_sentence()
         await send_sentence(m, corpus.texts[s.text_id], s.n, m.from_user.id)
@@ -428,10 +457,10 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         i = idx(t)
         await m.answer(T.DICTATION_TASK)
         await send_audio_file(m, t.clip(s.n), f"sent:{t.id}:{s.n}", "",
-                              kb([[("🐢 Медленнее", f"sl:{i}:{s.n}")]]), s.duration)
+                              kb([[("Медленнее", f"sl:{i}:{s.n}")]]), s.duration)
 
     @r.message(Command("dictation"))
-    @r.message(F.text == T.BTN_DICTATION)
+    @r.message(menu_button(T.BTN_DICTATION))
     async def dictation(m: Message, state: FSMContext):
         await new_dictation(m, state, m.from_user.id)
 
@@ -447,8 +476,8 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         s = corpus.sentence(data["text_id"], data["n"])
         t = corpus.texts[s.text_id]
         st = storage.settings(m.from_user.id)
-        await m.answer(f"Правильно:\n{html.escape(s.cyr)}\n<i>{translation(s, st['lang'])}</i>",
-                       reply_markup=kb([[("✍️ Ещё", "d"), ("📖 Контекст", f"s:{idx(t)}:{s.n}")]]))
+        await m.answer(f"В записи было так\n\n{html.escape(s.cyr)}\n<i>{translation(s, st['lang'])}</i>",
+                       reply_markup=kb([[("Ещё диктант", "d"), ("Открыть в записи", f"s:{idx(t)}:{s.n}")]]))
 
     # ---------------------------------------------------------------- тест
     async def new_quiz(m: Message, user_id: int):
@@ -459,15 +488,15 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         opts, right = quiz_options(corpus, s, lang)
         i = idx(t)
         storage.log(user_id, "quiz", f"{t.id}:{s.n}")
-        body = "❓ <b>Что здесь говорят?</b>\n\n" + "\n".join(
+        body = "Выберите перевод фразы.\n\n" + "\n".join(
             f"{k + 1}. {html.escape(o)}" for k, o in enumerate(opts))
         await send_audio_file(m, t.clip(s.n), f"sent:{t.id}:{s.n}", "", None, s.duration)
         await m.answer(body, reply_markup=kb([
             [(str(k + 1), f"qa:{i}:{s.n}:{k}:{right}") for k in range(len(opts))],
-            [("🐢 Медленнее", f"sl:{i}:{s.n}")]]))
+            [("Медленнее", f"sl:{i}:{s.n}")]]))
 
     @r.message(Command("quiz"))
-    @r.message(F.text == T.BTN_QUIZ)
+    @r.message(menu_button(T.BTN_QUIZ))
     async def quiz(m: Message):
         await new_quiz(m, m.from_user.id)
 
@@ -483,22 +512,24 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         s = t.sentences[int(n) - 1]
         ok = pick == right
         storage.answer(c.from_user.id, "quiz", t.id, int(n), 1.0 if ok else 0.0)
-        verdict = "✅ Верно!" if ok else f"❌ Нет, правильный ответ — {int(right) + 1}."
-        await c.answer("Верно!" if ok else "Мимо")
+        verdict = "Верно." if ok else f"Правильный вариант — {int(right) + 1}."
+        await c.answer()
         try:
             await c.message.edit_reply_markup(reply_markup=None)
         except TelegramBadRequest:
             pass
         await c.message.answer(
             f"{verdict}\n\n{html.escape(s.cyr)}\n<i>{html.escape(s.ru)}</i>",  # в тестах только предложения с переводом
-            reply_markup=kb([[("❓ Ещё", "q"), ("📖 Контекст", f"s:{i}:{n}")]]))
+            reply_markup=kb([[("Ещё фраза", "q"), ("Открыть в записи", f"s:{i}:{n}")]]))
 
     # ---------------------------------------------------------------- поиск
     @r.message(Command("search"))
-    @r.message(F.text == T.BTN_SEARCH)
-    async def search_prompt(m: Message, state: FSMContext):
-        await state.set_state(Mode.search)
-        await m.answer(T.SEARCH_PROMPT)
+    @r.message(menu_button(T.BTN_SEARCH))
+    async def search_prompt(m: Message, command: CommandObject | None = None):
+        if command and command.args:
+            await do_search(m, command.args)
+        else:
+            await m.answer(T.SEARCH_PROMPT)
 
     def mark(text: str, q: str) -> str:
         a, b = highlight(text, q)
@@ -513,7 +544,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         page = max(0, min(page, pages - 1))
         chunk = res[page * PAGE_RESULTS:(page + 1) * PAGE_RESULTS]
         more = "+" if len(res) >= 200 else ""
-        lines = [f"🔎 «{html.escape(q)}» — найдено {len(res)}{more}\n"]
+        lines = [f"«{html.escape(q)}» · {len(res)}{more}\n"]
         buttons = []
         for k, s in enumerate(chunk, page * PAGE_RESULTS + 1):
             t = corpus.texts[s.text_id]
@@ -548,7 +579,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
     @r.callback_query(F.data.startswith("sr:"))
     async def cb_results(c: CallbackQuery):
         if c.from_user.id not in last_search:
-            await c.answer("Поиск устарел, повторите запрос", show_alert=True)
+            await c.answer("Эти результаты устарели. Введите запрос ещё раз.", show_alert=True)
             return
         text, markup = results_page(c.from_user.id, int(c.data.split(":")[1]))
         try:
@@ -571,7 +602,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
     @r.message(StateFilter(Mode.report), Command("skip"))
     async def report_skip(m: Message, state: FSMContext):
         await state.clear()
-        await m.answer(T.REPORT_THANKS)
+        await m.answer("Спасибо, сообщение об ошибке получил.")
 
     @r.message(StateFilter(Mode.report), F.text, ~F.text.startswith("/"))
     async def report_text(m: Message, state: FSMContext):
@@ -588,32 +619,32 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
                 pass
 
     # ---------------------------------------------------------------- настройки
-    SCRIPTS = {"cyr": "Кириллица", "lat": "Латиница (транскрипция)", "both": "Обе"}
-    LANGS = {"ru": "Русский", "en": "English", "both": "Оба"}
+    SCRIPTS = {"cyr": "Кириллица", "lat": "Латиница", "both": "Обе"}
+    LANGS = {"ru": "Русский", "en": "Английский", "both": "Оба"}
 
     def settings_view(user_id: int):
         st = storage.settings(user_id)
         rows = [[(("• " if st["script"] == k else "") + v, f"set:script:{k}")
                  for k, v in SCRIPTS.items()],
                 [(("• " if st["lang"] == k else "") + v, f"set:lang:{k}") for k, v in LANGS.items()],
-                [(("✅" if st["spoiler"] else "⬜") + " Прятать текст под спойлер",
+                [(f"Текст под спойлером · {'вкл.' if st['spoiler'] else 'выкл.'}",
                   f"set:spoiler:{0 if st['spoiler'] else 1}")],
-                [(("✅" if st["asr_punctuation"] else "⬜") + " Пунктуация в расшифровке",
+                [(f"Пунктуация в расшифровке · {'вкл.' if st['asr_punctuation'] else 'выкл.'}",
                   f"set:asr_punctuation:{0 if st['asr_punctuation'] else 1}")]]
         stats = storage.user_stats(user_id)
+        text = "<b>Настройки</b>\n\nВыберите, как показывать калмыцкий текст и перевод."
         q = stats.get("quiz")
-        extra = ""
         if q:
-            extra = f"\n\nТест: {q[0]} ответов, верных {q[1] * 100:.0f}%."
+            answers = plural(q[0], "ответ", "ответа", "ответов")
+            text += f"\n\nУгадай перевод · {answers}, {q[1] * 100:.0f}% верных"
         d = stats.get("dictation")
         if d:
-            extra += f"\nДиктант: {d[0]} раз, в среднем {d[1] * 100:.0f}% слов."
-        text = ("⚙️ <b>Настройки</b>\n\nПервая строка — как показывать калмыцкий текст, "
-                "вторая — язык перевода." + extra)
+            attempts = plural(d[0], "попытка", "попытки", "попыток")
+            text += f"\n\nДиктант · {attempts}, в среднем {d[1] * 100:.0f}% слов совпало"
         return text, kb(rows)
 
     @r.message(Command("settings"))
-    @r.message(F.text == T.BTN_SETTINGS)
+    @r.message(menu_button(T.BTN_SETTINGS))
     async def settings(m: Message):
         storage.touch(m.from_user.id)
         text, markup = settings_view(m.from_user.id)
@@ -651,15 +682,13 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         score, diff = dictation_score(s.cyr, m.text)
         storage.answer(m.from_user.id, "dictation", t.id, s.n, score)
         st = storage.settings(m.from_user.id)
-        emoji = "🎉" if score >= 0.99 else "👍" if score >= 0.6 else "🙂"
         await m.answer(
-            f"{emoji} Верно {score * 100:.0f}% слов.\n\n{diff}\n\n<i>{translation(s, st['lang'])}</i>\n\n"
-            "<s>зачёркнуто</s> — ваше, <b>жирным</b> — как в записи, <u>подчёркнуто</u> — пропущено.",
-            reply_markup=kb([[("✍️ Ещё", "d"), ("📖 Контекст", f"s:{idx(t)}:{s.n}")]]))
+            f"Совпало {score * 100:.0f}% слов.\n\n{diff}\n\n<i>{translation(s, st['lang'])}</i>\n\n"
+            "<s>Лишнее или неточное</s>, <b>исправление</b>, <u>пропуск</u>.",
+            reply_markup=kb([[("Ещё диктант", "d"), ("Открыть в записи", f"s:{idx(t)}:{s.n}")]]))
 
     @r.message(F.text, ~F.text.startswith("/"))
-    async def free_text(m: Message, state: FSMContext):
-        await state.clear()
+    async def free_text(m: Message):
         await do_search(m, m.text)
 
     return r

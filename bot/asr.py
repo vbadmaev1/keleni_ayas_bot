@@ -19,16 +19,16 @@
 """
 import asyncio, hashlib, json, logging, os, re, subprocess, tempfile, time, urllib.request
 from pathlib import Path
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from .asr_punctuation import beam_words, greedy_words, punctuate, quiet_frames
+from .texts import ASR_BUSY, ASR_TOO_LONG
 
 log = logging.getLogger("keleni.asr")
 HERE = Path(__file__).resolve().parent
 SR = 16000
-ASR_STARTUP_SECONDS = 12
 RELEASE = "https://github.com/vbadmaev1/keleni_ayas_bot/releases/download/asr-r4"
 MODEL_URL = RELEASE + "/model_int8.onnx"
 LM_URL = RELEASE + "/lm_final.arpa"
@@ -66,7 +66,7 @@ class Limits:
         if d != today:
             n = 0
         if n >= self.daily:
-            return f"На сегодня лимит расшифровок исчерпан ({self.daily}). Завтра можно снова."
+            return f"Дневной лимит расшифровки исчерпан ({self.daily}). Попробуйте завтра."
         self.last[uid] = now
         self.day[uid] = (today, n + 1)
         return None
@@ -188,9 +188,6 @@ class Recognizer:
         self.last_used = 0.0
         self._sem = asyncio.Semaphore(1)     # одновременно распознаём только одну запись
         self._waiting = 0
-        self._active_until: Optional[float] = None
-        self._typical_audio_seconds = 30.0
-        self._seconds_per_audio_second = 0.8 if self.lm_enabled else 0.5
 
     # --- модель -------------------------------------------------------------
     def available(self) -> bool:
@@ -208,11 +205,11 @@ class Recognizer:
                 while chunk := r.read(1 << 20):
                     size += len(chunk)
                     if size > max_bytes:
-                        raise AsrError(f"Файл {label} больше допустимого размера.")
+                        raise RuntimeError(f"Файл {label} больше допустимого размера.")
                     f.write(chunk)
                     h.update(chunk)
             if sha and h.hexdigest() != sha:
-                raise AsrError(f"Файл {label} скачался с ошибкой (не сошлась SHA-256).")
+                raise RuntimeError(f"Файл {label} скачался с ошибкой (не сошлась SHA-256).")
             tmp.replace(path)
         except Exception:
             tmp.unlink(missing_ok=True)
@@ -220,27 +217,27 @@ class Recognizer:
 
     def _fetch(self) -> None:
         if not self.url:
-            raise AsrError("Модель распознавания не установлена.")
+            raise RuntimeError("Модель распознавания не установлена.")
         self._download(self.url, self.path, self.sha, 400 * 1024**2, "модели распознавания")
         self._model_verified = True
 
     def _fetch_lm(self) -> None:
         if not self.lm_url:
-            raise AsrError("Файл языковой модели не установлен.")
+            raise RuntimeError("Файл языковой модели не установлен.")
         self._download(self.lm_url, self.lm_path, self.lm_sha, 100 * 1024**2, "языковой модели")
         self._lm_verified = True
 
     @staticmethod
     def _verify_cached(path: Path, sha: str, max_bytes: int, label: str) -> None:
         if path.stat().st_size > max_bytes:
-            raise AsrError(f"Локальный файл {label} больше допустимого размера.")
+            raise RuntimeError(f"Локальный файл {label} больше допустимого размера.")
         if sha:
             h = hashlib.sha256()
             with open(path, "rb") as f:
                 while chunk := f.read(1 << 20):
                     h.update(chunk)
             if h.hexdigest() != sha:
-                raise AsrError(f"Локальный файл {label} повреждён (не сошлась SHA-256).")
+                raise RuntimeError(f"Локальный файл {label} повреждён (не сошлась SHA-256).")
 
     def _get_decoder(self):
         if not self.lm_enabled:
@@ -249,7 +246,7 @@ class Recognizer:
             return self._decoder
         fm = free_mb()
         if fm is not None and fm < env_int("ASR_LM_MIN_FREE_MB", 256):
-            raise AsrError("Сейчас не хватает памяти для языковой модели. Попробуйте позже или отключите ASR_LM_ENABLED.")
+            raise RuntimeError("Не хватает памяти для загрузки языковой модели.")
         if not self.lm_path.exists():
             self._fetch_lm()
         elif not self._lm_verified:
@@ -258,7 +255,7 @@ class Recognizer:
         try:
             from pyctcdecode import build_ctcdecoder
         except ImportError as e:
-            raise AsrError("Для декодирования со словарём не установлена pyctcdecode.") from e
+            raise RuntimeError("Для декодирования со словарём не установлена pyctcdecode.") from e
         labels = ["" for _ in self.inv]
         for i, ch in self.inv.items():
             labels[i] = " " if ch == "|" else "" if ch == "[PAD]" else "⁇" if ch == "[UNK]" else ch
@@ -282,7 +279,7 @@ class Recognizer:
             return self.session
         fm = free_mb()
         if fm is not None and fm < self.min_free:
-            raise AsrError("Сейчас не хватает памяти на сервере. Попробуйте позже.")
+            raise AsrError("На сервере не хватает памяти для распознавания. Попробуйте позже.")
         if not self.path.exists():
             self._fetch()
         elif not self._model_verified:
@@ -318,16 +315,16 @@ class Recognizer:
                 capture_output=True, timeout=60, check=True,
             )
         except subprocess.TimeoutExpired as e:
-            raise AsrError("Не удалось извлечь звук за 60 с.") from e
+            raise AsrError("Не получилось обработать файл. Попробуйте прислать фрагмент покороче.") from e
         except subprocess.CalledProcessError as e:
-            raise AsrError("Не получилось извлечь звук из файла.") from e
+            raise AsrError("Не удалось прочитать звук. Попробуйте прислать файл в другом формате.") from e
 
         wav = np.frombuffer(decoded.stdout, dtype="<f4")
         dur = len(wav) / SR
         if dur > self.max_sec:
-            raise AsrError(f"Запись длиннее {self.max_sec} с. Пришлите кусок покороче.")
+            raise AsrError(ASR_TOO_LONG.format(seconds=self.max_sec))
         if dur < 0.5:
-            raise AsrError("В файле нет звука или он слишком короткий.")
+            raise AsrError("В файле нет звука или его слишком мало. Пришлите другую запись.")
         sess = self._load()
         decoder = self._get_decoder()
         texts = []
@@ -364,56 +361,17 @@ class Recognizer:
     def release_reservation(self) -> None:
         self._waiting = max(0, self._waiting - 1)
 
-    def queue_full(self) -> bool:
-        return self._waiting >= self.queue_max
-
-    @property
-    def requests_ahead(self) -> int:
-        """Количество других принятых запросов сразу после резервирования слота."""
-        return max(0, self._waiting - 1)
-
-    def _processing_seconds(self, duration: float) -> float:
-        return 2 + duration * self._seconds_per_audio_second
-
-    def estimate_seconds(self, duration: Optional[float], file_size: int = 0, *, ahead: int = 0) -> Optional[float]:
-        if not duration:
-            return None
-        estimate = self._processing_seconds(duration) + file_size / (2 * 1024**2)
-        if (not ahead or self._active_until is None) and (
-            self.session is None or (self.lm_enabled and self._decoder is None)
-        ):
-            estimate += ASR_STARTUP_SECONDS
-        if ahead and self._active_until is not None:
-            estimate += max(0, self._active_until - time.monotonic())
-            ahead -= 1
-        return estimate + ahead * self._processing_seconds(self._typical_audio_seconds)
-
     async def transcribe_file(
         self, src: str, *, reserved: bool = False, punctuation: Optional[bool] = None,
-        duration_hint: Optional[float] = None, on_start: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> Tuple[List[str], float]:
         if not reserved and not self.try_reserve():
-            raise AsrError("Сейчас много запросов. Попробуйте через минуту.")
+            raise AsrError(ASR_BUSY)
         try:
             async with self._sem:
-                try:
-                    if on_start is not None:
-                        await on_start()
-                    loop = asyncio.get_running_loop()
-                    started = time.monotonic()
-                    was_loaded = self.session is not None and (not self.lm_enabled or self._decoder is not None)
-                    estimated = self._processing_seconds(duration_hint or self._typical_audio_seconds)
-                    self._active_until = started + estimated + (0 if was_loaded else ASR_STARTUP_SECONDS)
-                    # A timeout cannot stop a running executor thread.
-                    res = await loop.run_in_executor(None, self._run, src, punctuation)
-                    _, duration = res
-                    if was_loaded and duration >= 3:
-                        rate = min(10, max(0.05, (time.monotonic() - started) / duration))
-                        self._seconds_per_audio_second = 0.75 * self._seconds_per_audio_second + 0.25 * rate
-                    self._typical_audio_seconds = 0.75 * self._typical_audio_seconds + 0.25 * duration
-                    self.last_used = time.time()
-                    return res
-                finally:
-                    self._active_until = None
+                # A timeout cannot stop a running executor thread.
+                loop = asyncio.get_running_loop()
+                transcript = await loop.run_in_executor(None, self._run, src, punctuation)
+                self.last_used = time.time()
+                return transcript
         finally:
             self.release_reservation()
