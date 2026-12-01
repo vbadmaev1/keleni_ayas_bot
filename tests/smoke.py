@@ -20,10 +20,11 @@ from aiogram.methods import (AnswerCallbackQuery, EditMessageReplyMarkup, EditMe
                              SendChatAction, SendMessage, SendVoice)
 from aiogram.types import File, Message, Update
 
+from bot import texts
 from bot.asr import Recognizer
 from bot.asr_handlers import build_asr_router
 from bot.corpus import Corpus
-from bot.handlers import build_router
+from bot.handlers import build_router, main_menu
 from bot.practice import dictation_score
 from bot.storage import Storage
 
@@ -79,7 +80,7 @@ async def main():
 
     rec = FakeRecognizer(tmp)
     dp.include_router(build_asr_router(rec, {42, 43}, storage))
-    dp.include_router(build_router(corpus, storage, {42}))
+    dp.include_router(build_router(corpus, storage, {42}, tmp, asr_available=True))
     uid = [0]
 
     def upd(**kw):
@@ -107,8 +108,8 @@ async def main():
         }))
         messages = [call.text for call in session.calls if isinstance(call, SendMessage)]
         assert len(messages) == 2
-        assert "Начинаю распознавать запись" in messages[0]
-        assert "Примерное время до результата" in messages[0]
+        assert messages[0] == "Запись принята. Пришлю расшифровку."
+        assert not any(isinstance(call, EditMessageText) for call in session.calls)
         return messages[-1]
 
     def show(calls, label):
@@ -125,8 +126,28 @@ async def main():
             print(f"[{label}] {type(c).__name__}: {re.sub(r'\s+', ' ', body)[:150]!r} {btns[:8]}")
         return out
 
-    show(await text("/start"), "start")
-    show(await text("📚 Все записи"), "catalog")
+    start = show(await text("/start"), "start")[0]
+    assert start.text == texts.START
+
+    def labels(markup):
+        return [[button.text for button in row] for row in markup.keyboard]
+
+    home = [["Слушать", "Распознать речь"], ["Упражнения", "Поиск"]]
+    assert labels(start.reply_markup) == home
+    assert labels(main_menu(False)) == [["Слушать"], ["Упражнения", "Поиск"]]
+    listen = show(await text("Слушать"), "listen menu")[0]
+    assert labels(listen.reply_markup) == [
+        ["Все записи", "Случайная запись"], ["Случайная фраза"], ["В главное меню"],
+    ]
+    show(await text("Все записи"), "catalog")
+    back = show(await text("В главное меню"), "back to main")[0]
+    assert labels(back.reply_markup) == home
+    recognition = show(await text("Распознать речь"), "recognition prompt")[0]
+    assert recognition.text == texts.ASR_PROMPT
+    assert (await voice(USER)).startswith("кен ирв")
+    exercises = show(await text("Упражнения"), "exercises menu")[0]
+    assert labels(exercises.reply_markup) == [["Диктант", "Угадай перевод"], ["В главное меню"]]
+    show(await text("📚 Все записи"), "old keyboard")
     show(await click("g:nar:0"), "genre")
     show(await click("g:nar:5"), "genre p6")
     i = corpus.index["SFS_2008_Witch_flk"]
@@ -144,26 +165,31 @@ async def main():
     show(await click(f"s:{k}:1"), "sent unaligned")
     na = corpus.index["DBB_2007_Mother_flk"]
     show(await click(f"t:{na}"), "card no audio")
-    show(await text("🎲 Случайная запись"), "random")
+    random_recording = show(await text("Случайная запись"), "random")
+    assert len(random_recording) == 1 and isinstance(random_recording[0], SendVoice)
+    card_button = next(b for row in random_recording[0].reply_markup.inline_keyboard for b in row
+                       if b.text == "К записи")
+    show(await click(card_button.callback_data), "random recording card")
     show(await text("🎧 Случайное предложение"), "rsent")
     for q in ["волк", "мөрн", "морн", "tea", "бяяҗ", "zzzqqq"]:
         show(await text(q), f"search {q}")
     show(await click("sr:1"), "search p2")
-    calls = show(await text("✍️ Диктант"), "dictation")
+    assert "«Поиск»" in show(await text("/search Поиск"), "search for a button label")[0].text
+    show(await text("Диктант"), "dictation")
     show(await text("тер нег"), "dictation answer")
     show(await text("✍️ Диктант"), "dictation2")
     show(await text("/skip"), "skip")
     show(await text("✍️ Диктант"), "dictation3")
-    show(await text("🔎 Поиск"), "menu during dictation")
-    show(await text("тер"), "search after menu")
-    q = show(await text("❓ Угадай перевод"), "quiz")
+    show(await text("Поиск"), "menu during dictation")
+    assert "«тер»" in show(await text("тер"), "search after menu")[0].text
+    q = show(await text("Угадай перевод"), "quiz")
     qa = [b.callback_data for row in q[-1].reply_markup.inline_keyboard for b in row
           if b.callback_data.startswith("qa:")][0]
     show(await click(qa), "quiz answer")
-    settings = show(await text("⚙️ Настройки"), "settings")[0]
+    settings = show(await text("/settings"), "settings")[0]
     assert any(b.callback_data == "set:asr_punctuation:1" for row in settings.reply_markup.inline_keyboard for b in row)
     enabled = show(await click("set:asr_punctuation:1"), "enable punctuation")[0]
-    assert any(b.callback_data == "set:asr_punctuation:0" and b.text.startswith("✅")
+    assert any(b.callback_data == "set:asr_punctuation:0" and b.text == "Пунктуация в расшифровке · вкл."
                for row in enabled.reply_markup.inline_keyboard for b in row)
     assert (await voice(USER)).startswith("Кен ирв?")
     assert (await voice({**USER, "id": 43})).startswith("кен ирв")
@@ -189,7 +215,7 @@ async def main():
         assert "Автоматическая расшифровка" in show(await click(f"x:{p}:0"), "TV transcript")[0].text
         full = next(t for t in corpus.texts.values() if t.id.startswith("catalog_") and t.full_audio)
         assert show(await click(f"f:{corpus.index[full.id]}"), "additional full recording")
-    show(await text("ℹ️ О записях"), "about")
+    show(await text("/about"), "about")
     show(await text("/stats"), "stats")
 
     sc, diff = dictation_score("Нег үкртә, тер үкрән сааһад", "нег укртя тер укрән")

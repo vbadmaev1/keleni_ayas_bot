@@ -38,12 +38,13 @@ async def run() -> None:
 
     bot = Bot(cfg.token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
-    if rec.available():
+    asr_available = rec.available()
+    if asr_available:
         dp.include_router(build_asr_router(rec, cfg.admins, storage))   # раньше основного: ловит голосовые и аудио
         logging.getLogger("keleni").info("распознавание речи включено (потоков: %d, до %d с)", rec.threads, rec.max_sec)
     elif rec.enabled:
         logging.getLogger("keleni").warning("ASR_ENABLED=1, но модели нет (%s) и нет ASR_MODEL_URL", rec.path)
-    dp.include_router(build_router(corpus, storage, cfg.admins, cfg.data_dir))
+    dp.include_router(build_router(corpus, storage, cfg.admins, cfg.data_dir, asr_available=asr_available))
     await bot.set_my_commands([BotCommand(command=k, description=v)
                                for k, v in texts.COMMANDS.items()])
     me = await bot.get_me()
@@ -52,7 +53,7 @@ async def run() -> None:
         while True:
             await asyncio.sleep(60)
             rec.unload_if_idle()
-    if rec.available():
+    if asr_available:
         asyncio.create_task(reaper())
     await dp.start_polling(bot)
 
