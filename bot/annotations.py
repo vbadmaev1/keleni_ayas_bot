@@ -1,4 +1,5 @@
 import html
+import logging
 import random
 
 from aiogram import F, Router
@@ -23,6 +24,8 @@ def register_annotations(router: Router, corpus: Corpus, storage: Storage, admin
             if (sentence.transcript_kind == "automatic" and 12 <= sentence.duration <= 28
                     and 0 < len(sentence.cyr) <= 1500 and (path := recording.clip(sentence.n))):
                 clips[sentence.annotation_key] = (recording, sentence, path)
+
+    logging.getLogger(__name__).info("Отрывков для разметки: %d", len(clips))
 
     def options(token):
         return keyboard([[("Верно", f"an:yes:{token}"), ("Исправить", f"an:edit:{token}")],

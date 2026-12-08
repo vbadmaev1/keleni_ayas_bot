@@ -251,6 +251,23 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
     async def cb_noop(c: CallbackQuery):
         await c.answer()
 
+    def source_lines(t: Text) -> list[str]:
+        credits = " · ".join(t.source_authors + t.source_publisher)
+        lines = [html.escape(credits)] if credits else []
+        if t.source_url:
+            label = "Источник записи"
+            if t.source_authors:
+                label = "Оригинал в архиве Cambridge"
+            elif t.preview_end > t.preview_start:
+                label = "Полная запись на сайте источника"
+            links = [f'<a href="{html.escape(t.source_url, quote=True)}">{label}</a>']
+            for url in t.source_license_url:
+                version = url.rstrip("/").rsplit("/", 1)[-1]
+                license_label = f"CC BY-NC-ND {version}" if "/licenses/by-nc-nd/" in url else "Лицензия"
+                links.append(f'<a href="{html.escape(url, quote=True)}">{html.escape(license_label)}</a>')
+            lines.append(" · ".join(links))
+        return lines
+
     def text_card(t: Text):
         public = visible_sentences(t)
         lines = [f"<b>{html.escape(t.title_ru)}</b>"
@@ -279,9 +296,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         if t.description:
             description = t.description[:1400] + ("…" if len(t.description) > 1400 else "")
             lines.append(html.escape(description))
-        if t.source_url:
-            label = "Полная запись на сайте источника" if t.preview_end > t.preview_start else "Источник записи"
-            lines.append(f'<a href="{html.escape(t.source_url, quote=True)}">{label}</a>')
+        lines.extend(source_lines(t))
         if t.text_source_url:
             lines.append(f'<a href="{html.escape(t.text_source_url, quote=True)}">Печатный текст</a>')
         if t.partial:
@@ -336,10 +351,12 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             cap += f" · {html.escape(t.speaker_names)}"
         if is_preview:
             cap += f"\nФрагмент {fmt_dur(t.preview_start)}–{fmt_dur(t.preview_end)}."
+        source = "\n\n" + "\n".join(source_lines(t)) if t.source_authors else ""
         if t.description:
             brief = html.escape(t.description[:500]) + ("…" if len(t.description) > 500 else "")
-            if len(cap) + len(brief) + 2 <= 1000:
+            if len(cap) + len(brief) + 2 + len(source) <= 1000:
                 cap += "\n\n" + brief
+        cap += source
         i = idx(t)
         actions = []
         if visible_sentences(t):
@@ -350,7 +367,10 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         rows.append([("К записи", f"t:{i}")])
         await m.bot.send_chat_action(m.chat.id, "upload_voice")
         duration = t.preview_end - t.preview_start if is_preview else t.duration
-        await send_audio_file(m, path, f"{event}:{t.id}", cap, kb(rows), duration)
+        cache_key = f"{event}:{t.id}"
+        if path.parent.parent.name == "cambridge":
+            cache_key += ":cambridge"
+        await send_audio_file(m, path, cache_key, cap, kb(rows), duration)
 
     @r.callback_query(F.data.startswith("f:"))
     async def cb_full(c: CallbackQuery):

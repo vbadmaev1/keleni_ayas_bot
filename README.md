@@ -76,10 +76,12 @@ python -m bot.main
 Проверка без сети: `python tests/smoke.py`.
 
 ## Лицензия данных
-Записи, расшифровки и переводы — INEL Kalmyk Corpus 1.3, Universität Hamburg,
-CC BY-NC-SA 4.0 (https://creativecommons.org/licenses/by-nc-sa/4.0/).
-Аудио в `audio/` и кириллица в `corpus/corpus.json` — производные от корпуса
-под той же лицензией; использовать только некоммерчески, со ссылкой на источник.
+Записи, расшифровки и переводы из INEL Kalmyk Corpus 1.3 (Universität Hamburg)
+лицензированы по [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+Эта лицензия распространяется и на кириллицу в `corpus/corpus.json`.
+
+Для [записей Cambridge](CAMBRIDGE.md) действуют лицензии CC BY-NC-ND 3.0 или 4.0,
+указанные для каждой записи. Аудиодорожки лежат в `audio/cambridge/full`.
 
 ## Дополнительный аудиокаталог
 

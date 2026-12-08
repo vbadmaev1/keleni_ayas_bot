@@ -31,7 +31,7 @@ async def run() -> None:
                   RotatingFileHandler(cfg.data_dir / "bot.log", maxBytes=2_000_000,
                                       backupCount=5, encoding="utf-8")])
     logging.getLogger("aiogram.event").setLevel(logging.WARNING)
-    corpus = Corpus()
+    corpus = Corpus(recordings_dir=cfg.data_dir / "recordings")
     rec = Recognizer(cfg.data_dir)
     storage = Storage(cfg.data_dir / "bot.sqlite", asr_punctuation_default=rec.punctuation_enabled)
     logging.getLogger("keleni").info("корпус: %d текстов", len(corpus.texts))

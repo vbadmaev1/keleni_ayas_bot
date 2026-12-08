@@ -150,6 +150,13 @@ async def main():
         ["Все записи", "Случайная запись"], ["Случайная фраза"], ["В главное меню"],
     ]
     show(await text("Все записи"), "catalog")
+    cambridge = corpus.by_genre("recordings_kalmyk")[0]
+    archive_index = corpus.index[cambridge.id]
+    card = show(await click(f"t:{archive_index}"), "Cambridge card")[0]
+    assert cambridge.source_url in card.text and "Оригинал в архиве Cambridge" in card.text
+    assert "CC BY-NC-ND" in card.text
+    full = show(await click(f"f:{archive_index}"), "Cambridge audio")[0]
+    assert isinstance(full, SendVoice) and cambridge.source_url in full.caption
     back = show(await text("В главное меню"), "back to main")[0]
     assert labels(back.reply_markup) == home
     recognition = show(await text("Распознать речь"), "recognition prompt")[0]
