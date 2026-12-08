@@ -459,20 +459,26 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
                            reply_markup=sentence_kb(t, n))
             return
         storage.log(user_id, "slow" if slow else "sentence", f"{t.id}:{n}")
+        version = s.annotation_key if t.id.startswith("recording_") else ""
         if slow:
-            clip = await slow_version(clip)
+            clip = await slow_version(clip, version)
             if clip is None:
                 await m.answer("Не удалось замедлить запись. Попробуйте ещё раз.")
                 return
             cap = "🐢 " + cap
         key = f"{'slow' if slow else 'sent'}:{t.id}:{n}"
-        if t.id.startswith("recording_"):
-            key += f":{s.annotation_key}"
+        if version:
+            key += f":{version}"
+        if t.source_authors:
+            credits = "\n".join(source_lines(t))
+            if len(cap) + len(credits) + 2 <= 1000:
+                cap += "\n\n" + credits
         await send_audio_file(m, clip, key, cap, sentence_kb(t, n),
                               s.duration / (0.75 if slow else 1))
 
-    async def slow_version(clip: Path) -> Optional[Path]:
-        out = (cache_dir or AUDIO) / "slow" / clip.parent.name / clip.name
+    async def slow_version(clip: Path, version: str) -> Optional[Path]:
+        filename = f"{clip.stem}-{version}{clip.suffix}" if version else clip.name
+        out = (cache_dir or AUDIO) / "slow" / clip.parent.name / filename
         if out.exists():
             return out
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -750,7 +756,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             "<s>Лишнее или неточное</s>, <b>исправление</b>, <u>пропуск</u>.",
             reply_markup=kb([[("Ещё диктант", "d"), ("Открыть в записи", f"s:{idx(t)}:{s.n}")]]))
 
-    register_annotations(r, corpus, storage, admins, kb, send_audio_file)
+    register_annotations(r, corpus, storage, admins, kb, send_audio_file, source_lines)
 
     @r.message(F.text, ~F.text.startswith("/"))
     async def free_text(m: Message):

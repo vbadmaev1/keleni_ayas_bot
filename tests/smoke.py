@@ -157,6 +157,10 @@ async def main():
     assert "CC BY-NC-ND" in card.text
     full = show(await click(f"f:{archive_index}"), "Cambridge audio")[0]
     assert isinstance(full, SendVoice) and cambridge.source_url in full.caption
+    draft = cambridge.sentences[0]
+    excerpt = show(await click(f"s:{archive_index}:{draft.n}"), "Cambridge excerpt")[0]
+    assert isinstance(excerpt, SendVoice) and cambridge.source_url in excerpt.caption
+    assert draft.cyr not in excerpt.caption
     back = show(await text("В главное меню"), "back to main")[0]
     assert labels(back.reply_markup) == home
     recognition = show(await text("Распознать речь"), "recognition prompt")[0]

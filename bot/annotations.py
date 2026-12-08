@@ -17,7 +17,8 @@ class AnnotationInput(StatesGroup):
     correction = State()
 
 
-def register_annotations(router: Router, corpus: Corpus, storage: Storage, admins: set, keyboard, send_audio):
+def register_annotations(router: Router, corpus: Corpus, storage: Storage, admins: set, keyboard,
+                         send_audio, source_lines):
     clips = {}
     for recording in corpus.texts.values():
         for sentence in recording.sentences:
@@ -45,8 +46,10 @@ def register_annotations(router: Router, corpus: Corpus, storage: Storage, admin
         recording, sentence, path = clips[key]
         shown = (suggestions[key] or sentence.cyr) if key in review else sentence.cyr
         token = storage.record_annotation_prompt(user_id, key, shown)
-        await send_audio(message, path, f"annotate:{key}",
-                         f"<b>{html.escape(recording.title_ru[:200])}</b>", duration=sentence.duration)
+        caption = f"<b>{html.escape(recording.title_ru[:200])}</b>"
+        if recording.source_authors:
+            caption += "\n" + "\n".join(source_lines(recording))
+        await send_audio(message, path, f"annotate:{key}", caption, duration=sentence.duration)
         label = "Автоматическая расшифровка"
         if key in review:
             label = "Вариант участника" if suggestions[key] else "Участник отметил, что это не рассказ"
