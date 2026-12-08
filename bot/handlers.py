@@ -251,7 +251,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
     async def cb_noop(c: CallbackQuery):
         await c.answer()
 
-    def source_lines(t: Text) -> list[str]:
+    def source_block(t: Text) -> str:
         credits = " · ".join(t.source_authors + t.source_publisher)
         lines = [html.escape(credits)] if credits else []
         if t.source_url:
@@ -266,45 +266,48 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
                 license_label = f"CC BY-NC-ND {version}" if "/licenses/by-nc-nd/" in url else "Лицензия"
                 links.append(f'<a href="{html.escape(url, quote=True)}">{html.escape(license_label)}</a>')
             lines.append(" · ".join(links))
-        return lines
+        if t.text_source_url:
+            lines.append(f'<a href="{html.escape(t.text_source_url, quote=True)}">Печатный текст</a>')
+        return "\n".join(["<b>Источник</b>", *lines]) if lines else ""
 
     def text_card(t: Text):
         public = visible_sentences(t)
-        lines = [f"<b>{html.escape(t.title_ru)}</b>"
-                 + (f" <i>({html.escape(t.title_en)})</i>" if t.title_en else "")]
+        blocks = [f"<b>{html.escape(t.title_ru)}</b>"
+                  + (f" <i>({html.escape(t.title_en)})</i>" if t.title_en else "")]
+        details = []
         who = t.speaker_names
         if who:
-            lines.append(html.escape(who))
+            details.append(html.escape(who))
         meta = [x for x in (t.genre_ru, f"{t.dialect} говор" if t.dialect else "",
                             t.place, t.year) if x]
-        lines.append(" · ".join(meta))
-        counts = []
         if t.duration:
-            counts.append(fmt_dur(t.duration))
+            meta.append(fmt_dur(t.duration))
         if t.sentences:
             forms = ("фрагмент", "фрагмента", "фрагментов") if t.id.startswith("recording_") else (
                 "предложение", "предложения", "предложений")
-            counts.append(plural(len(t.sentences), *forms))
-        if counts:
-            lines.append(" · ".join(counts))
+            meta.append(plural(len(t.sentences), *forms))
+        if meta:
+            details.append(f"<i>{html.escape(' · '.join(meta))}</i>")
         if not t.audio:
-            lines.append("Доступен только текст.")
+            details.append("Доступен только текст.")
         elif not t.aligned and not t.id.startswith("catalog_"):
-            lines.append("Эту запись можно слушать только целиком.")
-        if t.note:
-            lines.append(html.escape(t.note))
-        if t.description:
-            description = t.description[:1400] + ("…" if len(t.description) > 1400 else "")
-            lines.append(html.escape(description))
-        lines.extend(source_lines(t))
-        if t.text_source_url:
-            lines.append(f'<a href="{html.escape(t.text_source_url, quote=True)}">Печатный текст</a>')
+            details.append("Эту запись можно слушать только целиком.")
         if t.partial:
             covered = t.sentences[-1].end
-            lines.append(f"Текст есть до отметки {fmt_dur(covered)}.")
+            details.append(f"Текст есть до отметки {fmt_dur(covered)}.")
+        if details:
+            blocks.append("\n".join(details))
+        if t.note:
+            blocks.append(html.escape(t.note))
+        if t.description:
+            description = t.description[:1400] + ("…" if len(t.description) > 1400 else "")
+            blocks.append(f"<b>Описание</b>\n{html.escape(description)}")
         first = public[0].cyr if public else ""
         if first:
-            lines.append(f"\n<i>{html.escape(first[:200])}…</i>")
+            excerpt = html.escape(first[:200]) + ("…" if len(first) > 200 else "")
+            blocks.append(f"<b>Фрагмент расшифровки</b>\n<i>{excerpt}</i>")
+        if source := source_block(t):
+            blocks.append(source)
         i = idx(t)
         rows = []
         if t.full_audio:
@@ -316,7 +319,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         if public:
             rows.append([(transcript_button(t), f"x:{i}:0")])
         rows.append([("К списку", f"g:{t.genre}:{corpus.by_genre(t.genre).index(t) // PAGE_TEXTS}")])
-        return "\n".join(lines), kb(rows)
+        return "\n\n".join(blocks), kb(rows)
 
     @r.callback_query(F.data.startswith("t:"))
     async def cb_text(c: CallbackQuery):
@@ -351,11 +354,12 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             cap += f" · {html.escape(t.speaker_names)}"
         if is_preview:
             cap += f"\nФрагмент {fmt_dur(t.preview_start)}–{fmt_dur(t.preview_end)}."
-        source = "\n\n" + "\n".join(source_lines(t)) if t.source_authors else ""
+        source = "\n\n" + source_block(t) if t.source_authors else ""
         if t.description:
             brief = html.escape(t.description[:500]) + ("…" if len(t.description) > 500 else "")
-            if len(cap) + len(brief) + 2 + len(source) <= 1000:
-                cap += "\n\n" + brief
+            description = f"\n\n<b>Описание</b>\n{brief}"
+            if len(cap) + len(description) + len(source) <= 1000:
+                cap += description
         cap += source
         i = idx(t)
         actions = []
@@ -424,10 +428,10 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         if public is None:
             return head
         s = public
-        out = f"{head}\n{spoil(kalmyk(s, st['script']), on)}"
+        out = f"{head}\n\n{spoil(kalmyk(s, st['script']), on)}"
         label = T.TRANSCRIPT_LABELS.get(s.transcript_kind)
         if label:
-            out += f"\n\n<i>{label}</i>"
+            out += f"\n<i>{label}</i>"
         tr = translation(s, st["lang"]).strip()
         if tr:
             out += f"\n\n{spoil('<i>' + tr + '</i>', on)}"
@@ -470,7 +474,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         if version:
             key += f":{version}"
         if t.source_authors:
-            credits = "\n".join(source_lines(t))
+            credits = source_block(t)
             if len(cap) + len(credits) + 2 <= 1000:
                 cap += "\n\n" + credits
         await send_audio_file(m, clip, key, cap, sentence_kb(t, n),
@@ -756,7 +760,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             "<s>Лишнее или неточное</s>, <b>исправление</b>, <u>пропуск</u>.",
             reply_markup=kb([[("Ещё диктант", "d"), ("Открыть в записи", f"s:{idx(t)}:{s.n}")]]))
 
-    register_annotations(r, corpus, storage, admins, kb, send_audio_file, source_lines)
+    register_annotations(r, corpus, storage, admins, kb, send_audio_file, source_block)
 
     @r.message(F.text, ~F.text.startswith("/"))
     async def free_text(m: Message):

@@ -150,13 +150,20 @@ async def main():
         ["Все записи", "Случайная запись"], ["Случайная фраза"], ["В главное меню"],
     ]
     show(await text("Все записи"), "catalog")
-    cambridge = corpus.by_genre("recordings_kalmyk")[0]
+    cambridge = next(t for t in corpus.by_genre("recordings_kalmyk")
+                     if t.title_ru == "Pavel Antonov, About My Clan")
     archive_index = corpus.index[cambridge.id]
     card = show(await click(f"t:{archive_index}"), "Cambridge card")[0]
     assert cambridge.source_url in card.text and "Оригинал в архиве Cambridge" in card.text
     assert "CC BY-NC-ND" in card.text
+    title, details, description, source = card.text.split("\n\n")
+    assert title == "<b>Pavel Antonov, About My Clan</b>"
+    assert details.startswith("<i>Калмыцкие записи · ")
+    assert description.startswith("<b>Описание</b>\nPavel relays a legend")
+    assert source.startswith("<b>Источник</b>\nTerbish, Baasanjav")
     full = show(await click(f"f:{archive_index}"), "Cambridge audio")[0]
     assert isinstance(full, SendVoice) and cambridge.source_url in full.caption
+    assert "\n\n<b>Описание</b>\n" in full.caption and "\n\n<b>Источник</b>\n" in full.caption
     draft = cambridge.sentences[0]
     excerpt = show(await click(f"s:{archive_index}:{draft.n}"), "Cambridge excerpt")[0]
     assert isinstance(excerpt, SendVoice) and cambridge.source_url in excerpt.caption
@@ -237,6 +244,7 @@ async def main():
         assert show(await click(f"f:{corpus.index[full.id]}"), "additional full recording")
     participant = {**USER, "id": 43}
     exercise = show(await text("Разметить аудио", participant), "annotation")
+    assert "\n\n<b>Автоматическая расшифровка</b>\n<code>" in exercise[1].text
     assert len(exercise) == 2 and isinstance(exercise[0], SendVoice) and "<code>" in exercise[1].text
     buttons = {button.text: button.callback_data for row in exercise[1].reply_markup.inline_keyboard
                for button in row}
