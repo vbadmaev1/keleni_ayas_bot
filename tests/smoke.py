@@ -3,6 +3,7 @@
     python tests/smoke.py
 """
 import asyncio
+from dataclasses import replace
 import re
 import sqlite3
 import sys
@@ -63,6 +64,14 @@ class FakeSession(BaseSession):
 
 async def main():
     corpus = Corpus()
+    if not any(s.transcript_kind == "automatic" and 12 <= s.duration <= 28 and t.clip(s.n)
+               for t in corpus.texts.values() for s in t.sentences):
+        recording, clip = next(
+            (t, s) for t in corpus.texts.values() for s in t.sentences
+            if t.id not in {"SFS_2008_Witch_flk", "LZB_2018_Bio_nar", "SGC_2007_Kalmyk_nar"}
+            and 12 <= s.duration <= 28 and t.clip(s.n))
+        recording.sentences[clip.n - 1] = replace(
+            clip, cyr="Черновик для проверки", lat="", ru="", en="", transcript_kind="automatic")
     tmp = Path(tempfile.mkdtemp())
     db = tmp / "db.sqlite"
     with sqlite3.connect(db) as legacy:
@@ -87,16 +96,16 @@ async def main():
         uid[0] += 1
         return Update.model_validate({"update_id": uid[0], **kw}, context={"bot": bot})
 
-    async def text(t):
+    async def text(t, user=USER):
         session.calls.clear()
         await dp.feed_update(bot, upd(message={"message_id": uid[0], "date": int(time.time()),
-                                                "chat": CHAT, "from": USER, "text": t}))
+                                                "chat": CHAT, "from": user, "text": t}))
         return list(session.calls)
 
-    async def click(data):
+    async def click(data, user=USER):
         session.calls.clear()
         await dp.feed_update(bot, upd(callback_query={
-            "id": str(uid[0]), "from": USER, "chat_instance": "c", "data": data,
+            "id": str(uid[0]), "from": user, "chat_instance": "c", "data": data,
             "message": {"message_id": 1, "date": int(time.time()), "chat": CHAT, "text": "x"}}))
         return list(session.calls)
 
@@ -123,7 +132,8 @@ async def main():
                 btns = [b.callback_data for row in kbd.inline_keyboard for b in row]
                 for d in btns:
                     assert len(d.encode()) <= 64, d
-            print(f"[{label}] {type(c).__name__}: {re.sub(r'\s+', ' ', body)[:150]!r} {btns[:8]}")
+            excerpt = re.sub(r"\s+", " ", body)[:150]
+            print(f"[{label}] {type(c).__name__}: {excerpt!r} {btns[:8]}")
         return out
 
     start = show(await text("/start"), "start")[0]
@@ -132,9 +142,9 @@ async def main():
     def labels(markup):
         return [[button.text for button in row] for row in markup.keyboard]
 
-    home = [["Слушать", "Распознать речь"], ["Упражнения", "Поиск"]]
+    home = [["Слушать", "Распознать речь"], ["Упражнения", "Поиск"], ["Разметить аудио"]]
     assert labels(start.reply_markup) == home
-    assert labels(main_menu(False)) == [["Слушать"], ["Упражнения", "Поиск"]]
+    assert labels(main_menu(False)) == [["Слушать"], ["Упражнения", "Поиск"], ["Разметить аудио"]]
     listen = show(await text("Слушать"), "listen menu")[0]
     assert labels(listen.reply_markup) == [
         ["Все записи", "Случайная запись"], ["Случайная фраза"], ["В главное меню"],
@@ -205,16 +215,46 @@ async def main():
     show(await click(f"er:{i}:3"), "report")
     show(await text("правильно так"), "report text")
     if any(t.id.startswith("catalog_") for t in corpus.texts.values()):
-        assert all(corpus.index[key] == index for key, index in Corpus(additional=None).index.items())
-        preview = next(t for t in corpus.texts.values() if t.preview_audio and t.has_automatic_transcript)
-        p = corpus.index[preview.id]
-        card = show(await click(f"t:{p}"), "TV preview card")[0]
-        assert "Автоматическая расшифровка. Возможны ошибки." in card.text
-        assert preview.source_url in card.text
-        assert show(await click(f"f:{p}"), "TV preview")[0].caption.startswith("<b>")
-        assert "Автоматическая расшифровка" in show(await click(f"x:{p}:0"), "TV transcript")[0].text
+        assert all(corpus.index[key] == index for key, index in Corpus(additional=None, recordings=None).index.items())
+        assert all(corpus.index[key] == index for key, index in Corpus(recordings=None).index.items())
+        removed = next(i for i, tid in enumerate(corpus.callback_order) if tid.startswith("catalog_tv_"))
+        assert not any(tid.startswith("catalog_tv_") for tid in corpus.texts)
+        stale = await click(f"f:{removed}")
+        assert [c.text for c in stale if isinstance(c, AnswerCallbackQuery)] == ["Эта запись больше не доступна."]
+        assert not any(isinstance(c, SendVoice) for c in stale)
         full = next(t for t in corpus.texts.values() if t.id.startswith("catalog_") and t.full_audio)
         assert show(await click(f"f:{corpus.index[full.id]}"), "additional full recording")
+    participant = {**USER, "id": 43}
+    exercise = show(await text("Разметить аудио", participant), "annotation")
+    assert len(exercise) == 2 and isinstance(exercise[0], SendVoice) and "<code>" in exercise[1].text
+    buttons = {button.text: button.callback_data for row in exercise[1].reply_markup.inline_keyboard
+               for button in row}
+    token = buttons["Исправить"].rsplit(":", 1)[-1]
+    clip_key, draft = storage.annotation_prompt(43, token)
+    assert storage.annotation_prompt(42, token) is None
+    assert len(draft) > 0
+    candidate = next(s for t in corpus.texts.values() for s in t.sentences
+                     if s.transcript_kind == "automatic" and s.annotation_key == clip_key)
+    clip_action = f"s:{corpus.index[candidate.text_id]}:{candidate.n}"
+    caption = show(await click(clip_action), "unreviewed clip")[0].caption
+    assert draft not in caption and "Автоматическая расшифровка" not in caption
+    assert not any(isinstance(c, SendMessage) for c in await click(buttons["Верно"]))
+    show(await click(buttons["Исправить"], participant), "annotation edit")
+    correction = "Калмыцкий текст <правка> для проверки"
+    show(await text(correction, participant), "annotation correction")
+    assert clip_key not in Storage(db).approved_transcripts()
+    review = show(await text("/annotate"), "moderator annotation")
+    assert "Вариант участника" in review[1].text and "&lt;правка&gt;" in review[1].text
+    accept = next(button.callback_data for row in review[1].reply_markup.inline_keyboard for button in row
+                  if button.text == "Верно")
+    show(await click(accept), "moderator approval")
+    assert Storage(db).approved_transcripts()[clip_key] == correction
+    caption = show(await click(clip_action), "approved clip")[0].caption
+    assert "&lt;правка&gt;" in caption
+    assert not any(isinstance(c, SendMessage) for c in await click(accept))
+    assert not corpus.search("правка для проверки")
+    approved_matches = corpus.search("проверки", approved=Storage(db).approved_transcripts())
+    assert any(match.cyr == correction for match in approved_matches)
     show(await text("/about"), "about")
     show(await text("/stats"), "stats")
 

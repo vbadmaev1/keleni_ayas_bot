@@ -5,11 +5,14 @@ file_id — главное: Telegram хранит загруженный фай�
 """
 
 import json
+import secrets
 import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Optional
+
+from .corpus import Sentence
 
 DEFAULTS = {"script": "cyr", "lang": "ru", "spoiler": 1, "asr_punctuation": 0}
 
@@ -32,6 +35,15 @@ class Storage:
                 ts REAL, user_id INTEGER, kind TEXT, payload TEXT);
             CREATE TABLE IF NOT EXISTS answers (
                 ts REAL, user_id INTEGER, mode TEXT, text_id TEXT, n INTEGER, score REAL);
+            CREATE TABLE IF NOT EXISTS annotations (
+                clip_key TEXT NOT NULL, user_id INTEGER NOT NULL, text_id TEXT NOT NULL,
+                n INTEGER NOT NULL, start REAL NOT NULL, end REAL NOT NULL,
+                decision TEXT NOT NULL, draft TEXT NOT NULL, transcript TEXT,
+                moderator INTEGER NOT NULL, ts REAL NOT NULL,
+                PRIMARY KEY (clip_key, user_id));
+            CREATE TABLE IF NOT EXISTS annotation_prompts (
+                token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, clip_key TEXT NOT NULL,
+                shown TEXT NOT NULL);
             """)
             self.db.execute("BEGIN IMMEDIATE")
             try:
@@ -113,6 +125,55 @@ class Storage:
                 "SELECT mode, COUNT(*), AVG(score) FROM answers WHERE user_id=? GROUP BY mode",
                 (user_id,)).fetchall()
         return {m: (n, avg or 0.0) for m, n, avg in rows}
+
+    def record_annotation_prompt(self, user_id: int, clip_key: str, shown: str) -> str:
+        token = secrets.token_hex(8)
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM annotation_prompts WHERE user_id=?", (user_id,))
+            self.db.execute("INSERT INTO annotation_prompts VALUES (?,?,?,?)", (token, user_id, clip_key, shown))
+        return token
+
+    def annotation_prompt(self, user_id: int, token: str) -> Optional[tuple[str, str]]:
+        with self.lock:
+            return self.db.execute(
+                "SELECT clip_key, shown FROM annotation_prompts WHERE token=? AND user_id=?",
+                (token, user_id),
+            ).fetchone()
+
+    def annotation_choices(self, user_id: int) -> tuple[set[str], dict[str, Optional[str]]]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT clip_key, user_id, decision, transcript, moderator FROM annotations ORDER BY ts"
+            ).fetchall()
+        resolved, suggestions = set(), {}
+        for key, voter, decision, transcript, moderator in rows:
+            if voter == user_id or (moderator and decision != "skip"):
+                resolved.add(key)
+            elif decision != "skip":
+                suggestions[key] = transcript
+        return resolved, suggestions
+
+    def approved_transcripts(self) -> dict[str, str]:
+        with self.lock:
+            return dict(self.db.execute(
+                "SELECT clip_key, transcript FROM annotations WHERE moderator=1 AND transcript IS NOT NULL"
+            ).fetchall())
+
+    def annotate(self, user_id: int, clip_key: str, sentence: Sentence,
+                 decision: str, transcript: Optional[str], is_moderator: bool) -> bool:
+        with self.lock, self.db:
+            row = self.db.execute("""
+                INSERT OR IGNORE INTO annotations
+                (clip_key,user_id,text_id,n,start,end,decision,draft,transcript,moderator,ts)
+                SELECT ?,?,?,?,?,?,?,?,?,?,?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM annotations WHERE clip_key=? AND moderator=1 AND decision <> 'skip'
+                )
+                """, (clip_key, user_id, sentence.text_id, sentence.n, sentence.start, sentence.end,
+                      decision, sentence.cyr, transcript, int(is_moderator), time.time(), clip_key))
+            if row.rowcount:
+                self.db.execute("DELETE FROM annotation_prompts WHERE user_id=? AND clip_key=?", (user_id, clip_key))
+            return row.rowcount == 1
 
     def global_stats(self) -> dict:
         with self.lock:

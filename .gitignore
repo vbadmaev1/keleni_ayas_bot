@@ -12,3 +12,8 @@ __pycache__/
 .vscode/
 audio/slow/
 research/
+
+# Imported source media and transcripts stay in the local archive.
+corpus/recordings.json
+audio/full/recording_*.ogg
+audio/sent/recording_*/

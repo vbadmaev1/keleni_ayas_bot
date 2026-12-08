@@ -31,6 +31,7 @@ from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton,
                            ReplyKeyboardMarkup)
 
 from . import texts as T
+from .annotations import register_annotations
 from .corpus import AUDIO, Corpus, Sentence, Text, highlight
 from .practice import dictation_score, quiz_options
 from .storage import Storage
@@ -77,7 +78,7 @@ SECTIONS = {
         [[T.BTN_DICTATION, T.BTN_QUIZ]],
     ),
 }
-MENU_BUTTONS = {*SECTIONS, T.BTN_RECOGNIZE, T.BTN_BACK, *T.LEGACY_BUTTONS, *T.LEGACY_BUTTONS.values()}
+MENU_BUTTONS = {*SECTIONS, T.BTN_RECOGNIZE, T.BTN_ANNOTATE, T.BTN_BACK, *T.LEGACY_BUTTONS, *T.LEGACY_BUTTONS.values()}
 
 
 def reply_menu(rows: List[List[str]]) -> ReplyKeyboardMarkup:
@@ -90,7 +91,7 @@ def main_menu(asr_available: bool) -> ReplyKeyboardMarkup:
     listen = [T.BTN_LISTEN]
     if asr_available:
         listen.append(T.BTN_RECOGNIZE)
-    return reply_menu([listen, [T.BTN_EXERCISES, T.BTN_SEARCH]])
+    return reply_menu([listen, [T.BTN_EXERCISES, T.BTN_SEARCH], [T.BTN_ANNOTATE]])
 
 
 def build_router(corpus: Corpus, storage: Storage, admins: set,
@@ -107,6 +108,17 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             if state is not None:
                 await state.clear()
         return await handler(event, data)
+    @r.callback_query.outer_middleware()
+    async def check_catalog_link(handler, event: CallbackQuery, data):
+        action, _, rest = (event.data or "").partition(":")
+        if action in {"t", "f", "x", "s", "sl", "er", "qa"}:
+            slot = rest.partition(":")[0]
+            if (not slot.isdecimal() or int(slot) >= len(corpus.callback_order)
+                    or corpus.callback_order[int(slot)] not in corpus.texts):
+                await event.answer("Эта запись больше не доступна.")
+                return None
+        return await handler(event, data)
+
     last_search: Dict[int, tuple] = {}     # user_id -> (query, [Sentence])
     slow_lock = asyncio.Lock()
 
@@ -115,7 +127,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         return corpus.index[t.id]
 
     def by_idx(i: str) -> Text:
-        return corpus.texts[corpus.order[int(i)]]
+        return corpus.texts[corpus.callback_order[int(i)]]
 
     def kalmyk(s: Sentence, script: str) -> str:
         cyr, lat = html.escape(s.cyr), html.escape(s.lat or s.cyr)
@@ -178,7 +190,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
     @r.message(Command("about"))
     @r.message(menu_button(T.BTN_ABOUT))
     async def about(m: Message):
-        inel = [t for t in corpus.texts.values() if not t.genre.startswith("manual")]
+        inel = [t for t in corpus.texts.values() if not t.genre.startswith(("manual", "recordings_"))]
         manual = [t for t in corpus.texts.values() if t.genre in {"manual", "manual_other"}]
         extra = len(corpus.texts) - len(inel) - len(manual)
         n_sent = sum(len(t.sentences) for t in inel)
@@ -188,7 +200,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             text += T.ABOUT_MANUAL.format(texts=len(manual), sent=sum(len(t.sentences) for t in manual))
         if extra:
             text += (f"\n\n<b>Аудиокаталог</b> · {extra} записей. "
-                     "В карточках указано, откуда запись и как её расшифровали.")
+                     "В карточках указаны источники записей.")
         await m.answer(text, disable_web_page_preview=True)
 
     # ---------------------------------------------------------------- каталог
@@ -240,6 +252,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         await c.answer()
 
     def text_card(t: Text):
+        public = visible_sentences(t)
         lines = [f"<b>{html.escape(t.title_ru)}</b>"
                  + (f" <i>({html.escape(t.title_en)})</i>" if t.title_en else "")]
         who = t.speaker_names
@@ -248,18 +261,24 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         meta = [x for x in (t.genre_ru, f"{t.dialect} говор" if t.dialect else "",
                             t.place, t.year) if x]
         lines.append(" · ".join(meta))
-        info = plural(len(t.sentences), "предложение", "предложения", "предложений")
+        counts = []
         if t.duration:
-            info = f"{fmt_dur(t.duration)} · " + info
-        lines.append(info)
+            counts.append(fmt_dur(t.duration))
+        if t.sentences:
+            forms = ("фрагмент", "фрагмента", "фрагментов") if t.id.startswith("recording_") else (
+                "предложение", "предложения", "предложений")
+            counts.append(plural(len(t.sentences), *forms))
+        if counts:
+            lines.append(" · ".join(counts))
         if not t.audio:
             lines.append("Доступен только текст.")
         elif not t.aligned and not t.id.startswith("catalog_"):
             lines.append("Эту запись можно слушать только целиком.")
         if t.note:
             lines.append(html.escape(t.note))
-        if t.has_automatic_transcript:
-            lines.append(T.AUTOMATIC_TRANSCRIPT)
+        if t.description:
+            description = t.description[:1400] + ("…" if len(t.description) > 1400 else "")
+            lines.append(html.escape(description))
         if t.source_url:
             label = "Полная запись на сайте источника" if t.preview_end > t.preview_start else "Источник записи"
             lines.append(f'<a href="{html.escape(t.source_url, quote=True)}">{label}</a>')
@@ -268,7 +287,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         if t.partial:
             covered = t.sentences[-1].end
             lines.append(f"Текст есть до отметки {fmt_dur(covered)}.")
-        first = t.sentences[0].cyr if t.sentences else ""
+        first = public[0].cyr if public else ""
         if first:
             lines.append(f"\n<i>{html.escape(first[:200])}…</i>")
         i = idx(t)
@@ -278,8 +297,9 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         elif t.preview_audio:
             rows.append([("Слушать фрагмент", f"f:{i}")])
         if t.aligned:
-            rows.append([("По предложениям", f"s:{i}:1")])
-        rows.append([(transcript_button(t), f"x:{i}:0")])
+            rows.append([(segment_button(t), f"s:{i}:1")])
+        if public:
+            rows.append([(transcript_button(t), f"x:{i}:0")])
         rows.append([("К списку", f"g:{t.genre}:{corpus.by_genre(t.genre).index(t) // PAGE_TEXTS}")])
         return "\n".join(lines), kb(rows)
 
@@ -293,8 +313,15 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             await c.message.answer(text, reply_markup=markup)
         await c.answer()
 
+    def segment_button(t: Text) -> str:
+        return "По фрагментам" if t.id.startswith("recording_") else "По предложениям"
+
     def transcript_button(t: Text) -> str:
-        return "Расшифровка" if t.id.startswith("catalog_") else "Текст с переводом"
+        return "Расшифровка" if t.id.startswith(("catalog_", "recording_")) else "Текст с переводом"
+
+    def visible_sentences(t: Text) -> list[Sentence]:
+        approved = storage.approved_transcripts()
+        return [s for candidate in t.sentences if (s := candidate.public_text(approved)) is not None]
 
     async def send_full(m: Message, t: Text, user_id: int):
         path = t.full_audio or t.preview_audio
@@ -309,10 +336,17 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             cap += f" · {html.escape(t.speaker_names)}"
         if is_preview:
             cap += f"\nФрагмент {fmt_dur(t.preview_start)}–{fmt_dur(t.preview_end)}."
+        if t.description:
+            brief = html.escape(t.description[:500]) + ("…" if len(t.description) > 500 else "")
+            if len(cap) + len(brief) + 2 <= 1000:
+                cap += "\n\n" + brief
         i = idx(t)
-        rows = [[(transcript_button(t), f"x:{i}:0")]]
+        actions = []
+        if visible_sentences(t):
+            actions.append((transcript_button(t), f"x:{i}:0"))
         if t.aligned:
-            rows[0].append(("По предложениям", f"s:{i}:1"))
+            actions.append((segment_button(t), f"s:{i}:1"))
+        rows = [actions]
         rows.append([("К записи", f"t:{i}")])
         await m.bot.send_chat_action(m.chat.id, "upload_voice")
         duration = t.preview_end - t.preview_start if is_preview else t.duration
@@ -327,7 +361,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
     # ---------------------------------------------------------------- текст целиком
     def text_pages(t: Text, script: str, lang: str) -> List[str]:
         pages, cur = [], ""
-        for s in t.sentences:
+        for s in visible_sentences(t):
             tr = translation(s, lang)
             label = T.TRANSCRIPT_LABELS.get(s.transcript_kind)
             timestamp = f" · {fmt_dur(s.start)}" if label else ""
@@ -343,7 +377,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             cur += block
         if cur:
             pages.append(cur)
-        return pages or ["Текста для этой записи пока нет."]
+        return pages or ["Проверенной расшифровки пока нет."]
 
     @r.callback_query(F.data.startswith("x:"))
     async def cb_fulltext(c: CallbackQuery):
@@ -366,6 +400,10 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
     def sentence_caption(s: Sentence, t: Text, st: dict, spoiler: Optional[bool] = None) -> str:
         on = bool(st["spoiler"]) if spoiler is None else spoiler
         head = f"<b>{html.escape(t.title_ru)}</b> · {s.n}/{len(t.sentences)}"
+        public = s.public_text(storage.approved_transcripts())
+        if public is None:
+            return head
+        s = public
         out = f"{head}\n{spoil(kalmyk(s, st['script']), on)}"
         label = T.TRANSCRIPT_LABELS.get(s.transcript_kind)
         if label:
@@ -373,7 +411,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         tr = translation(s, st["lang"]).strip()
         if tr:
             out += f"\n\n{spoil('<i>' + tr + '</i>', on)}"
-        return out
+        return out if len(out) <= 990 else head
 
     def sentence_kb(t: Text, n: int):
         i, total = idx(t), len(t.sentences)
@@ -383,9 +421,13 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         nav.append(("🔁", f"s:{i}:{n}"))
         if n < total:
             nav.append(("▶️", f"s:{i}:{n + 1}"))
-        return kb([nav,
-                   [("Медленнее (0,75×)", f"sl:{i}:{n}"), ("Сообщить об ошибке", f"er:{i}:{n}")],
-                   [("Весь текст", f"x:{i}:0"), ("К записи", f"t:{i}")]])
+        actions = [("Медленнее (0,75×)", f"sl:{i}:{n}")]
+        if t.sentences[n - 1].public_text(storage.approved_transcripts()) is not None:
+            actions.append(("Сообщить об ошибке", f"er:{i}:{n}"))
+        links = [("К записи", f"t:{i}")]
+        if visible_sentences(t):
+            links.insert(0, ("Весь текст", f"x:{i}:0"))
+        return kb([nav, actions, links])
 
     async def send_sentence(m: Message, t: Text, n: int, user_id: int, slow: bool = False):
         s = t.sentences[n - 1]
@@ -404,6 +446,8 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
                 return
             cap = "🐢 " + cap
         key = f"{'slow' if slow else 'sent'}:{t.id}:{n}"
+        if t.id.startswith("recording_"):
+            key += f":{s.annotation_key}"
         await send_audio_file(m, clip, key, cap, sentence_kb(t, n),
                               s.duration / (0.75 if slow else 1))
 
@@ -553,8 +597,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             )
             tr = mark(s.en if st["lang"] == "en" else s.ru, q) or "перевода нет"
             icon = "🔊" if t.clip(s.n) else "📄"
-            label = f" · {T.AUTOMATIC_TRANSCRIPT}" if s.transcript_kind == "automatic" else ""
-            lines.append(f"<b>{k}.</b> {icon} <i>{html.escape(t.title_ru)}</i>, #{s.n}{label}\n{kal}\n— {tr}\n")
+            lines.append(f"<b>{k}.</b> {icon} <i>{html.escape(t.title_ru)}</i>, #{s.n}\n{kal}\n— {tr}\n")
             buttons.append((f"{icon} {k}", f"s:{idx(t)}:{s.n}"))
         nav = []
         if page > 0:
@@ -567,7 +610,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
 
     async def do_search(m: Message, q: str):
         q = q.strip()[:100]
-        res = corpus.search(q)
+        res = corpus.search(q, approved=storage.approved_transcripts())
         storage.log(m.from_user.id, "search", q)
         if not res:
             await m.answer(T.NO_RESULTS.format(q=html.escape(q)))
@@ -686,6 +729,8 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             f"Совпало {score * 100:.0f}% слов.\n\n{diff}\n\n<i>{translation(s, st['lang'])}</i>\n\n"
             "<s>Лишнее или неточное</s>, <b>исправление</b>, <u>пропуск</u>.",
             reply_markup=kb([[("Ещё диктант", "d"), ("Открыть в записи", f"s:{idx(t)}:{s.n}")]]))
+
+    register_annotations(r, corpus, storage, admins, kb, send_audio_file)
 
     @r.message(F.text, ~F.text.startswith("/"))
     async def free_text(m: Message):

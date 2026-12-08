@@ -325,6 +325,9 @@ class Recognizer:
             raise AsrError(ASR_TOO_LONG.format(seconds=self.max_sec))
         if dur < 0.5:
             raise AsrError("В файле нет звука или его слишком мало. Пришлите другую запись.")
+        return self.recognize_waveform(wav, punctuation), dur
+
+    def recognize_waveform(self, wav: np.ndarray, punctuation: bool = False) -> List[str]:
         sess = self._load()
         decoder = self._get_decoder()
         texts = []
@@ -349,7 +352,7 @@ class Recognizer:
                 texts.append(t)
         if punctuation:
             texts = punctuate(timed_words, quiet_frames(wav, SR))
-        return texts, dur
+        return texts
 
     def try_reserve(self) -> bool:
         """Reserve a bounded slot before downloading an upload (single asyncio event loop)."""

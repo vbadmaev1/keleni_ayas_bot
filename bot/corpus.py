@@ -1,9 +1,10 @@
 """Корпус: загрузка corpus/corpus.json, поиск, вспомогательные функции."""
 
+import hashlib
 import json
 import random
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -89,6 +90,23 @@ class Sentence:
     def duration(self) -> float:
         return self.end - self.start
 
+    @property
+    def annotation_key(self) -> str:
+        # A vote belongs to the exact clip and draft, even if the catalog is reordered.
+        source = json.dumps([self.text_id, self.n, self.start, self.end, self.cyr], ensure_ascii=False)
+        return hashlib.sha256(source.encode()).hexdigest()[:20]
+
+    def public_text(self, approved: dict[str, str]) -> Optional["Sentence"]:
+        if self.transcript_kind != "automatic":
+            return self
+        if not approved:
+            return None
+        corrected = approved.get(self.annotation_key)
+        if corrected is None:
+            return None
+        return replace(self, cyr=corrected, lat="", ru="", en="", folded=fold(corrected),
+                       transcript_kind="reviewed")
+
 
 @dataclass
 class Text:
@@ -107,6 +125,7 @@ class Text:
     partial: bool
     sentences: List[Sentence]
     note: str = ""
+    description: str = ""
     source_url: str = ""
     text_source_url: str = ""
     preview_start: float = 0.0
@@ -140,16 +159,21 @@ class Text:
 class Corpus:
     def __init__(self, path: Path = ROOT / "corpus" / "corpus.json",
                  manual: Path = ROOT / "corpus" / "manual.json",
-                 additional: Optional[Path] = ROOT / "corpus" / "additional.json"):
+                 additional: Optional[Path] = ROOT / "corpus" / "additional.json",
+                 recordings: Optional[Path] = ROOT / "corpus" / "recordings.json"):
         raw = json.load(open(path, encoding="utf-8"))
         if manual and Path(manual).exists():   # собранные вручную записи (tools/add_manual.py)
             raw += json.load(open(manual, encoding="utf-8"))
         existing_ids = {t["id"] for t in raw}
         if additional and Path(additional).exists():
             raw += json.loads(Path(additional).read_text(encoding="utf-8"))
+        imported = json.loads(Path(recordings).read_text(encoding="utf-8")) if recordings and Path(recordings).exists() else []
+        imported_ids = {row["id"] for row in imported}
+        raw += imported
         self.texts: Dict[str, Text] = {}
-        self.order: List[str] = []
         for t in raw:
+            if t["id"].startswith("catalog_tv_") and t.get("preview_end", 0) > t.get("preview_start", 0):
+                continue
             sents = [Sentence(text_id=t["id"], transcript_kind=s.get("transcript_kind", ""),
                               **{k: s[k] for k in
                               ("n", "start", "end", "lat", "cyr", "ru", "en")})
@@ -158,11 +182,13 @@ class Corpus:
                 s.folded = " | ".join(fold(x) for x in (s.cyr, s.lat, s.ru, s.en))
             fields = {k: t[k] for k in Text.__dataclass_fields__ if k != "sentences" and k in t}
             self.texts[t["id"]] = Text(**fields, sentences=sents)
-            self.order.append(t["id"])
-        # сортировка каталога: по названию внутри жанра
-        self.order.sort(key=lambda i: (i not in existing_ids, self.texts[i].genre.startswith("manual"),
-                                       self.texts[i].genre, self.texts[i].title_ru))
-        self.index = {tid: k for k, tid in enumerate(self.order)}
+        catalog = [t for t in raw if t["id"] not in imported_ids]
+        catalog.sort(key=lambda t: (t["id"] not in existing_ids, t["genre"].startswith("manual"),
+                                    t["genre"], t["title_ru"]))
+        # IDs from old Telegram buttons keep their slots after TV excerpts are hidden.
+        self.callback_order = [t["id"] for t in catalog + imported]
+        self.order = [tid for tid in self.callback_order if tid in self.texts]
+        self.index = {tid: index for index, tid in enumerate(self.callback_order) if tid in self.texts}
         self._playable: Dict[tuple, List[Sentence]] = {}
 
     # --- выборки -----------------------------------------------------------
@@ -185,7 +211,7 @@ class Corpus:
         if key not in self._playable:
             self._playable[key] = [
                 s for i in self.order for s in self.texts[i].sentences
-                if self.texts[i].clip(s.n) and s.duration <= max_len and s.ru
+                if s.transcript_kind != "automatic" and self.texts[i].clip(s.n) and s.duration <= max_len and s.ru
                 and min_words <= len(s.cyr.split()) <= max_words]
         return self._playable[key]
 
@@ -199,7 +225,7 @@ class Corpus:
         return self.texts[text_id].sentences[n - 1]
 
     # --- поиск -------------------------------------------------------------
-    def search(self, query: str, limit: int = 200) -> List[Sentence]:
+    def search(self, query: str, limit: int = 200, *, approved: Optional[dict[str, str]] = None) -> List[Sentence]:
         """Ищем во всех полях: кириллица, латиница, русский, английский.
         Сначала совпадения с началом слова, потом подстрока."""
         variants = [v.strip() for v in _fold_query(query) if v.strip()]
@@ -208,8 +234,12 @@ class Corpus:
         tiers: List[List[Sentence]] = [[], [], []]
         pats = [(re.compile(r"(?<![\w])" + re.escape(v) + r"(?![\w])"),
                  re.compile(r"(?<![\w])" + re.escape(v))) for v in variants]
+        approved = approved or {}
         for i in self.order:
-            for s in self.texts[i].sentences:
+            for candidate in self.texts[i].sentences:
+                s = candidate.public_text(approved)
+                if s is None:
+                    continue
                 best = 3
                 for v, (whole, start) in zip(variants, pats):
                     if v not in s.folded:
