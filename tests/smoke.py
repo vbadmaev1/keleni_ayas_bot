@@ -4,6 +4,7 @@
 """
 import asyncio
 from dataclasses import replace
+import html
 import re
 import sqlite3
 import sys
@@ -161,6 +162,8 @@ async def main():
     assert details.startswith("<i>Калмыцкие записи · ")
     assert description.startswith("<b>Описание</b>\nPavel relays a legend")
     assert source.startswith("<b>Источник</b>\nTerbish, Baasanjav")
+    card_buttons = {button.text: button.callback_data for row in card.reply_markup.inline_keyboard
+                    for button in row}
     full = show(await click(f"f:{archive_index}"), "Cambridge audio")[0]
     assert isinstance(full, SendVoice) and cambridge.source_url in full.caption
     assert "\n\n<b>Описание</b>\n" in full.caption and "\n\n<b>Источник</b>\n" in full.caption
@@ -168,6 +171,18 @@ async def main():
     excerpt = show(await click(f"s:{archive_index}:{draft.n}"), "Cambridge excerpt")[0]
     assert isinstance(excerpt, SendVoice) and cambridge.source_url in excerpt.caption
     assert draft.cyr not in excerpt.caption
+    transcript = show(await click(card_buttons["Расшифровка"]), "Cambridge transcript")[0]
+    assert "Фрагмент 1/11" in transcript.text and texts.AUTOMATIC_TRANSCRIPT in transcript.text
+    assert html.escape(draft.cyr) in transcript.text
+    transcript_buttons = {button.text: button.callback_data
+                          for row in transcript.reply_markup.inline_keyboard for button in row}
+    assert transcript_buttons["Слушать фрагмент"] == f"s:{archive_index}:1"
+    second = show(await click(transcript_buttons["Следующий ▶"]), "Cambridge transcript next")[0]
+    assert isinstance(second, EditMessageText) and "Фрагмент 2/11" in second.text
+    assert html.escape(cambridge.sentences[1].cyr) in second.text
+    recording = corpus.by_genre("recordings_xinjiang")[0]
+    xinjiang = show(await click(f"t:{corpus.index[recording.id]}"), "Xinjiang card")[0]
+    assert all(button.text != "Расшифровка" for row in xinjiang.reply_markup.inline_keyboard for button in row)
     back = show(await text("В главное меню"), "back to main")[0]
     assert labels(back.reply_markup) == home
     recognition = show(await text("Распознать речь"), "recognition prompt")[0]
@@ -274,6 +289,13 @@ async def main():
     assert not corpus.search("правка для проверки")
     approved_matches = corpus.search("проверки", approved=Storage(db).approved_transcripts())
     assert any(match.cyr == correction for match in approved_matches)
+    page, cambridge_draft = next((p, s) for p, s in enumerate(cambridge.sentences)
+                                 if s.annotation_key != clip_key)
+    assert storage.annotate(42, cambridge_draft.annotation_key, cambridge_draft,
+                            "correct", "Выверенный текст", True)
+    approved_page = show(await click(f"x:{archive_index}:{page}"), "Cambridge approved transcript")[0]
+    assert "Выверенный текст" in approved_page.text and "Проверено вручную." in approved_page.text
+    assert html.escape(cambridge_draft.cyr) not in approved_page.text
     show(await text("/about"), "about")
     show(await text("/stats"), "stats")
 

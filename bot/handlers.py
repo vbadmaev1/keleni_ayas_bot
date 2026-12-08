@@ -111,7 +111,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
     @r.callback_query.outer_middleware()
     async def check_catalog_link(handler, event: CallbackQuery, data):
         action, _, rest = (event.data or "").partition(":")
-        if action in {"t", "f", "x", "s", "sl", "er", "qa"}:
+        if action in {"t", "f", "x", "xp", "s", "sl", "er", "qa"}:
             slot = rest.partition(":")[0]
             if (not slot.isdecimal() or int(slot) >= len(corpus.callback_order)
                     or corpus.callback_order[int(slot)] not in corpus.texts):
@@ -316,7 +316,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             rows.append([("Слушать фрагмент", f"f:{i}")])
         if t.aligned:
             rows.append([(segment_button(t), f"s:{i}:1")])
-        if public:
+        if public or transcript_fragments(t):
             rows.append([(transcript_button(t), f"x:{i}:0")])
         rows.append([("К списку", f"g:{t.genre}:{corpus.by_genre(t.genre).index(t) // PAGE_TEXTS}")])
         return "\n\n".join(blocks), kb(rows)
@@ -341,6 +341,11 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         approved = storage.approved_transcripts()
         return [s for candidate in t.sentences if (s := candidate.public_text(approved)) is not None]
 
+    def transcript_fragments(t: Text) -> list[Sentence]:
+        if t.genre == "recordings_kalmyk":
+            return [s for s in t.sentences if s.cyr.strip()]
+        return []
+
     async def send_full(m: Message, t: Text, user_id: int):
         path = t.full_audio or t.preview_audio
         if path is None:
@@ -363,7 +368,7 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         cap += source
         i = idx(t)
         actions = []
-        if visible_sentences(t):
+        if transcript_fragments(t) or visible_sentences(t):
             actions.append((transcript_button(t), f"x:{i}:0"))
         if t.aligned:
             actions.append((segment_button(t), f"s:{i}:1"))
@@ -403,11 +408,45 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
             pages.append(cur)
         return pages or ["Проверенной расшифровки пока нет."]
 
+    def fragment_transcript(t: Text, fragments: list[Sentence], page: int, script: str):
+        page = max(0, min(page, len(fragments) - 1))
+        draft = fragments[page]
+        sentence = draft.public_text(storage.approved_transcripts()) or draft
+        label = T.TRANSCRIPT_LABELS.get(sentence.transcript_kind, "")
+        timing = f"{fmt_dur(sentence.start)}–{fmt_dur(sentence.end)}"
+        blocks = [
+            f"<b>{html.escape(t.title_ru)}</b>\nФрагмент {sentence.n}/{len(t.sentences)} · {timing}",
+            kalmyk(sentence, script),
+        ]
+        if label:
+            blocks.insert(1, f"<i>{label}</i>")
+
+        i = idx(t)
+        rows = []
+        if t.clip(sentence.n):
+            rows.append([("Слушать фрагмент", f"s:{i}:{sentence.n}")])
+        nav = []
+        if page > 0:
+            nav.append(("◀ Предыдущий", f"xp:{i}:{page - 1}"))
+        if page < len(fragments) - 1:
+            nav.append(("Следующий ▶", f"xp:{i}:{page + 1}"))
+        rows.extend([nav, [("К записи", f"t:{i}")]])
+        return "\n\n".join(blocks), kb(rows)
+
+    @r.callback_query(F.data.startswith("xp:"))
     @r.callback_query(F.data.startswith("x:"))
     async def cb_fulltext(c: CallbackQuery):
-        _, i, page = c.data.split(":")
+        action, i, page = c.data.split(":")
         t = by_idx(i)
         st = storage.settings(c.from_user.id)
+        if fragments := transcript_fragments(t):
+            text, markup = fragment_transcript(t, fragments, int(page), st["script"])
+            if action == "xp":
+                await c.message.edit_text(text, reply_markup=markup)
+            else:
+                await c.message.answer(text, reply_markup=markup)
+            await c.answer()
+            return
         pages = text_pages(t, st["script"], st["lang"])
         page = max(0, min(int(page), len(pages) - 1))
         head = f"<b>{html.escape(t.title_ru)}</b>"
@@ -449,7 +488,10 @@ def build_router(corpus: Corpus, storage: Storage, admins: set,
         if t.sentences[n - 1].public_text(storage.approved_transcripts()) is not None:
             actions.append(("Сообщить об ошибке", f"er:{i}:{n}"))
         links = [("К записи", f"t:{i}")]
-        if visible_sentences(t):
+        if fragments := transcript_fragments(t):
+            page = next((page for page, sentence in enumerate(fragments) if sentence.n == n), 0)
+            links.insert(0, ("Расшифровка", f"x:{i}:{page}"))
+        elif visible_sentences(t):
             links.insert(0, ("Весь текст", f"x:{i}:0"))
         return kb([nav, actions, links])
 
